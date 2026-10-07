@@ -67,6 +67,83 @@ function permissionReply(optionId, options) {
   return { outcome: { outcome: "selected", optionId: option.optionId } };
 }
 
+/**
+ * One queued decision, as every reader needs it.
+ *
+ * The menu bar and the panel must offer the *same* options, and the options are
+ * the agent's own — neither surface may invent an "allow". So the projection
+ * lives here rather than being written twice.
+ */
+function permissionView(entry) {
+  return {
+    id: entry.id,
+    at: entry.at,
+    expiresAt: entry.expiresAt,
+    toolCall: entry.toolCall,
+    options: entry.options,
+  };
+}
+
+/** The text of a DSH content-block list, ignoring anything not meant to be read. */
+function textOfContent(content) {
+  const list = Array.isArray(content) ? content : content === undefined ? [] : [content];
+  return list
+    .filter((block) => block?.type === "text" && typeof block.text === "string")
+    .map((block) => block.text)
+    .join("");
+}
+
+/**
+ * Fold a live view session's event log into the few lines a menu bar can show.
+ *
+ * The conversation's record lives in the agent; the DSH session is a *view* of
+ * it, and this reads that view's own log — so the menu bar shows what the panel
+ * shows without a second copy that could drift. DSH's own event shapes are the
+ * input here (`user/message`, `assistant/message`, `tool/call`), which is why
+ * this is a fold and not a format.
+ *
+ * Reasoning is deliberately dropped: the panel folds it away by default, and a
+ * menu-bar window is the wrong place to expand it. Tool calls are kept as one
+ * line each, because "what is it doing right now" is most of the question.
+ *
+ * Accepts either a real `Session` (`log`) or the test double (`events`).
+ *
+ * @param {object} session
+ * @param {number} [limit] How many trailing lines to keep.
+ * @returns {Array<{role: "user"|"assistant"|"tool", text: string}>}
+ */
+export function chatTranscript(session, limit = 10) {
+  const events = Array.isArray(session?.log) ? session.log : Array.isArray(session?.events) ? session.events : [];
+  const lines = [];
+  for (const event of events) {
+    const data = event?.data ?? {};
+    if (event?.type === "user/message") {
+      const text = textOfContent(data.content);
+      if (text !== "") lines.push({ role: "user", text });
+      continue;
+    }
+    if (event?.type === "assistant/message") {
+      const text = textOfContent(data.message?.content);
+      if (text === "") continue;
+      const previous = lines[lines.length - 1];
+      // The view publishes one event per block, so one answer can arrive as
+      // several. Joining them keeps the window from breaking a paragraph in two.
+      if (previous?.role === "assistant") previous.text += text;
+      else lines.push({ role: "assistant", text });
+      continue;
+    }
+    if (event?.type === "tool/call") {
+      lines.push({ role: "tool", text: String(data.name ?? "tool") });
+      continue;
+    }
+    if (event?.type === "tool/result" && data.error !== undefined) {
+      lines.push({ role: "tool", text: `✗ ${String(data.error?.name ?? "tool")}` });
+    }
+  }
+  const count = Number.isFinite(limit) && limit > 0 ? Math.round(limit) : lines.length;
+  return lines.slice(-count);
+}
+
 /** Settle every waiting decision for one conversation — a stop is not an answer, it is a refusal. */
 function cancelPermissionsFor(key) {
   for (const entry of [...permissions.values()]) {
@@ -186,6 +263,37 @@ export const chatOps = [
       const action = typeof payload?.action === "string" ? payload.action : "open";
       const key = typeof payload?.key === "string" ? payload.key : "";
 
+      // What the menu bar window renders: the open conversations, folded from
+      // their own view logs, plus whatever they are waiting on. A read is a read
+      // — it opens nothing and starts no agent, so a window can poll it.
+      if (action === "read") {
+        const keys = key === "" ? [...chats.keys()] : [key];
+        const open = [];
+        for (const one of keys) {
+          const live = chats.get(one);
+          if (live === undefined) continue;
+          const card = host.findCard(one);
+          open.push({
+            key: one,
+            // The card may be gone (the session was deleted) while the agent is
+            // still running; the conversation is still readable either way.
+            title: card?.title ?? null,
+            agent: live.agent,
+            agentLabel: card?.agentLabel ?? live.agent,
+            environment: live.environment,
+            sessionId: live.sessionId,
+            // The window offers the same two copy actions the panel does, and
+            // they come from the same card.
+            cwd: card?.cwd ?? null,
+            resumeCommand: card?.resumeCommand ?? null,
+            busy: live.busy === true,
+            messages: chatTranscript(live.chat.session, 12),
+            pending: [...permissions.values()].filter((entry) => entry.key === one).map(permissionView),
+          });
+        }
+        return { ok: true, chats: open };
+      }
+
       if (action === "stop") {
         const live = chats.get(key);
         // A decision this conversation was waiting on is over with it. Leaving it
@@ -217,8 +325,15 @@ export const chatOps = [
         if (live === undefined) return { ok: false, error: "this conversation is not open" };
         const text = typeof payload?.text === "string" ? payload.text : "";
         if (text.trim() === "") return { ok: false, error: "nothing to send" };
-        const result = await live.chat.prompt(text);
-        return { ok: true, sessionId: live.sessionId, stopReason: result?.stopReason ?? null };
+        // Published so the menu bar can say "正在回答…" while the turn runs: the
+        // op is awaited the whole time, and a silent window looks broken.
+        live.busy = true;
+        try {
+          const result = await live.chat.prompt(text);
+          return { ok: true, sessionId: live.sessionId, stopReason: result?.stopReason ?? null };
+        } finally {
+          live.busy = false;
+        }
       }
 
       // A second open on the same row replaces the first: two agents writing into
@@ -304,13 +419,7 @@ export const chatOps = [
 
       const pending = [...permissions.values()]
         .filter((entry) => entry.key === key)
-        .map((entry) => ({
-          id: entry.id,
-          at: entry.at,
-          expiresAt: entry.expiresAt,
-          toolCall: entry.toolCall,
-          options: entry.options,
-        }));
+        .map(permissionView);
       return { ok: true, pending };
     },
   }),

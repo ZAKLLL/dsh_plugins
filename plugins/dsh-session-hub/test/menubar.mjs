@@ -30,6 +30,8 @@ const {
   helperNeedsBuild,
   menubarPaths,
   normalizeMenubarConfig,
+  openChats,
+  payloadFor,
   readMenubarCommand,
   startMenubar,
   swiftcCandidates,
@@ -137,11 +139,62 @@ equal(failed.active.id, "pro14uu", "but the switcher still knows where the panel
 console.log("menubar: snapshot shape, including the unreachable case");
 
 /* ------------------------------------------------------------------ *
+ * 2b. The conversations in that snapshot
+ * ------------------------------------------------------------------ */
+
+const longText = "x".repeat(4000);
+const trimmed = openChats([
+  {
+    key: "codex:/a.jsonl",
+    title: "a chat",
+    agent: "codex",
+    agentLabel: "Codex",
+    environment: "pro14",
+    sessionId: "sess-1",
+    cwd: "/tmp/work",
+    resumeCommand: "codex resume def",
+    busy: true,
+    messages: Array.from({ length: 20 }, (_unused, index) => ({ role: "assistant", text: `line ${index}` })),
+    pending: [
+      {
+        id: "perm-1",
+        expiresAt: 99,
+        toolCall: { title: "bash", kind: "execute" },
+        options: [
+          { optionId: "allow", name: "允许一次", kind: "allow_once" },
+          { optionId: "reject", name: "拒绝" },
+          { name: "没有 id 的选项" },
+        ],
+      },
+    ],
+    // A preview's prose must not ride along into the conversation document.
+    input: "not for the wire",
+  },
+  { key: null },
+]);
+equal(trimmed.length, 2, "every open conversation is carried");
+equal(trimmed[0].messages.length, 10, "but only the tail of a conversation — this file is rewritten on a timer");
+equal(trimmed[0].messages[9].text, "line 19", "and it is the newest ten");
+equal(trimmed[0].input, undefined, "a field nobody declared does not leak through");
+equal(trimmed[0].busy, true, "the busy flag survives, so the window can say so");
+equal(trimmed[0].options, undefined, "options belong to a decision, not to the conversation");
+equal(trimmed[0].pending[0].options.length, 2, "an option without an id is not offered — it could not be answered");
+equal(trimmed[0].pending[0].options[0].name, "允许一次", "and the agent's own wording is what is shown");
+equal(trimmed[0].cwd, "/tmp/work", "the window can copy the working directory");
+equal(trimmed[0].resumeCommand, "codex resume def");
+
+const capped = openChats([{ key: "k", messages: [{ role: "assistant", text: longText }] }]);
+ok(capped[0].messages[0].text.length < longText.length, "a very long answer is capped for the wire");
+ok(capped[0].messages[0].text.endsWith("…"), "and says so, rather than looking truncated by accident");
+equal(openChats(undefined).length, 0, "no conversations is a normal answer");
+console.log("menubar: conversation trimming and option copying");
+
+/* ------------------------------------------------------------------ *
  * 3. The command protocol
  * ------------------------------------------------------------------ */
 
 equal(validMenubarCommand({ action: "environment", id: "pro14uu", seq: 1 }).id, "pro14uu");
-equal(validMenubarCommand({ action: "refresh", seq: 2 }).id, null, "a refresh needs no machine");
+equal(validMenubarCommand({ action: "refresh", seq: 2 }).id, undefined, "a refresh needs no machine");
 equal(
   validMenubarCommand({ action: "environment", id: "pro14uu", seq: 1.5 }).seq,
   1.5,
@@ -153,7 +206,40 @@ equal(validMenubarCommand({ action: "environment", id: "x", seq: "soon" }), null
 equal(validMenubarCommand({ action: "environment", id: "", seq: 5 }), null, "an empty id is refused");
 equal(validMenubarCommand(null), null);
 equal(validMenubarCommand([{ action: "refresh", seq: 6 }]), null, "an array is not a command");
-console.log("menubar: command validation");
+
+// The conversation commands, which is how the menu bar drives ACP.
+equal(validMenubarCommand({ action: "chat-open", key: "k", seq: 7 }).key, "k", "a conversation can be opened");
+equal(validMenubarCommand({ action: "chat-stop", key: "k", seq: 8 }).key, "k");
+const prompt = validMenubarCommand({ action: "chat-prompt", key: "k", text: "hello", seq: 9 });
+equal(prompt.text, "hello", "and a turn can be sent");
+equal(validMenubarCommand({ action: "chat-prompt", key: "k", seq: 10 }), null, "an empty turn is refused");
+equal(
+  validMenubarCommand({ action: "chat-prompt", text: "hello", seq: 11 }),
+  null,
+  "a turn with no conversation is refused",
+);
+const answer = validMenubarCommand({ action: "chat-permission", key: "k", id: "perm-1", optionId: "allow", seq: 12 });
+equal(answer.optionId, "allow", "a decision carries the option the agent offered");
+equal(
+  validMenubarCommand({ action: "chat-permission", key: "k", id: "perm-1", optionId: "", seq: 13 }).optionId,
+  "",
+  "and an empty option id survives, because that is how a surface says refuse",
+);
+equal(
+  validMenubarCommand({ action: "chat-permission", key: "k", seq: 14 }),
+  null,
+  "but a decision with no request id is refused",
+);
+console.log("menubar: command validation, including the conversation commands");
+
+equal(payloadFor({ action: "chat-prompt", key: "k", text: "hi" }).op, "chat", "a turn becomes the chat op");
+equal(payloadFor({ action: "chat-prompt", key: "k", text: "hi" }).action, "prompt", "with the prompt action");
+equal(payloadFor({ action: "chat-permission", key: "k", id: "p", optionId: "" }).op, "chatPermission");
+equal(payloadFor({ action: "chat-permission", key: "k", id: "p" }).optionId, "", "an absent answer becomes a refusal");
+equal(payloadFor({ action: "chat-open", key: "k" }).action, "open");
+equal(payloadFor({ action: "environment", id: "e" }).op, "environment");
+equal(payloadFor({ action: "refresh" }), null, "a refresh needs no op — publishing is the refresh");
+console.log("menubar: command to op mapping");
 
 const dir = join(process.env.DSH_SESSION_HUB_HOME, "menubar");
 const paths = menubarPaths(dir);
@@ -191,6 +277,34 @@ const isDarwin = process.platform === "darwin";
 if (!isDarwin) {
   console.log("menubar: not macOS — skipping the bridge loop and the native rendering check");
 } else {
+  const PREVIEW_WITH_CHAT = {
+    ...PREVIEW,
+    sessions: PREVIEW.sessions.map((session, index) => ({ ...session, canChat: index === 0 })),
+  };
+  const OPEN_CHAT = {
+    key: "claude:/tmp/a.jsonl",
+    title: "a session",
+    agent: "claude",
+    agentLabel: "Claude Code",
+    environment: null,
+    sessionId: "sess-1",
+    cwd: "/tmp/a",
+    resumeCommand: "claude --resume abc",
+    busy: false,
+    messages: [
+      { role: "user", text: "hello there" },
+      { role: "assistant", text: "hi" },
+    ],
+    pending: [
+      {
+        id: "perm-1",
+        expiresAt: 9,
+        toolCall: { title: "bash", kind: "execute" },
+        options: [{ optionId: "allow", name: "允许一次" }, { optionId: "reject", name: "拒绝" }],
+      },
+    ],
+  };
+
   const seen = [];
   const spawned = [];
   const killed = [];
@@ -198,11 +312,14 @@ if (!isDarwin) {
 
   const dispose = startMenubar(
     {},
-    { menubar: { enabled: true, stateIntervalMs: 20, commandIntervalMs: 10 } },
+    { menubar: { enabled: true, stateIntervalMs: 20, commandIntervalMs: 10, chatIntervalMs: 10 } },
     {
       dispatch: async (payload) => {
         seen.push(payload);
-        if (payload.op === "preview") return PREVIEW;
+        if (payload.op === "preview") return PREVIEW_WITH_CHAT;
+        if (payload.op === "chat" && payload.action === "read") return { ok: true, chats: [OPEN_CHAT] };
+        if (payload.op === "chat") return { ok: true, sessionId: "sess-1" };
+        if (payload.op === "chatPermission") return { ok: true, answered: true };
         if (payload.op === "environment") return { ok: true, active: { id: payload.id }, environments: ENVIRONMENTS.environments };
         return { ok: false, error: `unexpected op ${payload.op}` };
       },
@@ -237,10 +354,60 @@ if (!isDarwin) {
   equal(written.runningCount, PREVIEW.runningCount, "the state file must carry the preview's count");
   equal(written.sessions.length, 2, "and its sessions");
   ok(written.generatedAt > 0, "stamped with a real clock");
+  ok(
+    seen.some((payload) => payload.op === "chat" && payload.action === "read"),
+    "the bridge must ask for the open conversations, not just the sessions",
+  );
+  equal(written.chats.length, 1, "and publish them");
+  equal(written.chats[0].messages.length, 2, "with their transcript");
+  equal(written.chats[0].pending[0].options.length, 2, "and the decision the agent is waiting on");
+  equal(written.sessions[0].canChat, true, "a session that can be answered says so");
+  equal(written.sessions[1].canChat, false, "and one that cannot does not pretend it can");
+  ok(
+    await waitFor(() => seen.filter((payload) => payload.op === "chat" && payload.action === "read").length >= 3, "a faster cadence"),
+    "the publish cadence must speed up while a conversation is open",
+  );
+  console.log("menubar: the bridge publishes the open conversations");
+
+  // The three conversation commands, end to end through the file protocol.
+  await writeFile(paths.command, JSON.stringify({ action: "chat-open", key: "claude:/tmp/a.jsonl", seq: 200 }), "utf8");
+  ok(
+    await waitFor(() => seen.some((payload) => payload.op === "chat" && payload.action === "open"), "the chat-open"),
+    "opening a conversation from the menu must reach the chat op",
+  );
+
+  await writeFile(
+    paths.command,
+    JSON.stringify({ action: "chat-prompt", key: "claude:/tmp/a.jsonl", text: "接着写", seq: 201 }),
+    "utf8",
+  );
+  ok(
+    await waitFor(() => seen.some((payload) => payload.op === "chat" && payload.action === "prompt"), "the prompt"),
+    "a reply typed in the window must reach the chat op",
+  );
+  equal(
+    seen.find((payload) => payload.action === "prompt").text,
+    "接着写",
+    "with the text verbatim, including non-ASCII",
+  );
+
+  await writeFile(
+    paths.command,
+    JSON.stringify({ action: "chat-permission", key: "claude:/tmp/a.jsonl", id: "perm-1", optionId: "allow", seq: 202 }),
+    "utf8",
+  );
+  ok(
+    await waitFor(() => seen.some((payload) => payload.op === "chatPermission"), "the permission answer"),
+    "answering a decision must reach the permission op",
+  );
+  const answered = seen.find((payload) => payload.op === "chatPermission");
+  equal(answered.id, "perm-1", "naming the request");
+  equal(answered.optionId, "allow", "and the agent's own option");
+  console.log("menubar: open, prompt and answer all reach the chat ops");
 
   // A switch from the menu goes through the environment op, exactly as a click
   // in the panel would, so the choice is persisted the same way.
-  await writeFile(paths.command, JSON.stringify({ action: "environment", id: "pro14uu", seq: 100 }), "utf8");
+  await writeFile(paths.command, JSON.stringify({ action: "environment", id: "pro14uu", seq: 203 }), "utf8");
   ok(
     await waitFor(
       () => seen.some((payload) => payload.op === "environment" && payload.action === "set"),
@@ -254,7 +421,7 @@ if (!isDarwin) {
 
   // A refresh asks for nothing but a fresh snapshot.
   const beforeRefresh = seen.filter((payload) => payload.op === "environment").length;
-  await writeFile(paths.command, JSON.stringify({ action: "refresh", seq: 101 }), "utf8");
+  await writeFile(paths.command, JSON.stringify({ action: "refresh", seq: 300 }), "utf8");
   await new Promise((resolve) => setTimeout(resolve, 150));
   equal(
     seen.filter((payload) => payload.op === "environment").length,
@@ -305,11 +472,13 @@ if (!isDarwin) {
     // The dump is the menu, as text. Asserting it here is what makes the Swift
     // formatting — two lines, units, the pending warning — a checked fact rather
     // than something only a pair of eyes on a menu bar would notice.
-    await writeFile(
-      paths.state,
-      JSON.stringify(buildMenubarState({ environments: ENVIRONMENTS, preview: PREVIEW, now: Date.now() })),
-      "utf8",
-    );
+    const swiftState = buildMenubarState({
+      environments: ENVIRONMENTS,
+      preview: PREVIEW_WITH_CHAT,
+      chats: [OPEN_CHAT],
+      now: Date.now(),
+    });
+    await writeFile(paths.state, JSON.stringify(swiftState), "utf8");
     const dump = (await execFileAsync(paths.binary, ["--dir", dir, "--dump"])).stdout;
     ok(dump.includes("STATUS exclamationmark.triangle 2"), `a pending session must warn in the status item:\n${dump}`);
     ok(dump.includes("HEADER 运行中 2 · pro14"), `the header must name the count and the machine:\n${dump}`);
@@ -319,9 +488,35 @@ if (!isDarwin) {
       `a session line must spell out agent, project, CPU, memory and uptime:\n${dump}`,
     );
     ok(dump.includes("等确认 bash"), `and say what it is waiting on:\n${dump}`);
+    ok(dump.includes("等你决定"), `a session with a live conversation must say so:\n${dump}`);
+    ok(dump.includes(`CANCHAT claude:/tmp/a.jsonl`), `and only a session that can be answered is clickable:\n${dump}`);
+    // The decision block: the agent's own options, verbatim.
+    ok(dump.includes("DECISION bash | a session"), `a waiting decision must be named:\n${dump}`);
+    ok(dump.includes("OPTION 允许一次") && dump.includes("OPTION 拒绝"), `with the agent's own options:\n${dump}`);
     ok(dump.includes("ENV * pro14"), `the active machine must be ticked in the switcher:\n${dump}`);
     ok(dump.includes("ENV   本机"), `and the others listed:\n${dump}`);
+    // The transcript is rendered by the same function the window uses.
+    ok(dump.includes("CHAT claude:/tmp/a.jsonl"), `the open conversation must be reported:\n${dump}`);
+    ok(dump.includes("T|你") && dump.includes("T|hello there"), `with the person's own turn:\n${dump}`);
+    ok(dump.includes("T|回答") && dump.includes("T|hi"), `and the agent's:\n${dump}`);
     console.log("menubar: the native helper builds, runs, and renders the snapshot");
+
+    // And the window itself — built, laid out, and reporting its own controls.
+    const window_ = (await execFileAsync(paths.binary, ["--dir", dir, "--dump-window"])).stdout;
+    ok(window_.includes("TITLE a session"), `the window must be titled with the session:\n${window_}`);
+    ok(window_.includes("STATUS 等你决定 · 本机"), `and say what it is waiting on:\n${window_}`);
+    ok(window_.includes("PLACEHOLDER 回复…（回车发送）"), `with a reply field:\n${window_}`);
+    ok(window_.includes("PERMVISIBLE 1"), `the decision row must be visible:\n${window_}`);
+    ok(window_.includes("PROMPT ⚠ bash"), `naming the tool it is about:\n${window_}`);
+    ok(
+      window_.includes(`BUTTON 允许一次 -> claude:/tmp/a.jsonl|perm-1|allow`),
+      `and each option must carry the key, request and option it answers:\n${window_}`,
+    );
+    ok(
+      window_.includes(`BUTTON 拒绝 -> claude:/tmp/a.jsonl|perm-1|reject`),
+      `so a click cannot answer the wrong question:\n${window_}`,
+    );
+    console.log("menubar: the quick reply window builds and carries its decision payloads");
   }
 }
 

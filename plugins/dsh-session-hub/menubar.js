@@ -43,8 +43,23 @@ export const MENUBAR_SOURCE = join(HERE, "menubar", "SessionHubMenuBar.swift");
  * `stateIntervalMs` matches the live view's own 2-second poll, so the menu and
  * the panel age together. `commandIntervalMs` is faster because it is the delay
  * a person feels after clicking a machine — and it only reads a tiny file.
+ *
+ * `chatIntervalMs` only applies while a conversation is open, and it is much
+ * faster because it is typed into: a reply that shows up two seconds after the
+ * agent stopped talking is the difference between a window and a toy.
  */
-export const MENUBAR_DEFAULTS = { enabled: false, stateIntervalMs: 2000, commandIntervalMs: 500 };
+export const MENUBAR_DEFAULTS = {
+  enabled: false,
+  stateIntervalMs: 2000,
+  commandIntervalMs: 500,
+  chatIntervalMs: 800,
+};
+
+/** One message's worth of text on the wire; the window is a view, not an archive. */
+const CHAT_TEXT_LIMIT = 2000;
+
+/** How many trailing lines of a conversation the window renders. */
+const CHAT_LINE_LIMIT = 10;
 
 const STATE_FILE = "state.json";
 const COMMAND_FILE = "command.json";
@@ -64,6 +79,7 @@ export function normalizeMenubarConfig(config) {
     enabled: raw.enabled === true,
     stateIntervalMs: boundedInt(raw.stateIntervalMs, MENUBAR_DEFAULTS.stateIntervalMs, 500, 60000),
     commandIntervalMs: boundedInt(raw.commandIntervalMs, MENUBAR_DEFAULTS.commandIntervalMs, 100, 10000),
+    chatIntervalMs: boundedInt(raw.chatIntervalMs, MENUBAR_DEFAULTS.chatIntervalMs, 200, 10000),
   };
 }
 
@@ -81,14 +97,17 @@ export function menubarPaths(dir) {
 }
 
 /**
- * Fold the two op answers into the one document the helper reads.
+ * Fold the op answers into the one document the helper reads.
  *
  * The sessions are copied field by field rather than spread, because this file
  * is the helper's whole vocabulary: a field that is not listed here does not
  * exist as far as the menu is concerned, and a stray large one (a preview's
  * `input` / `output`, say) would be rewritten every two seconds for nothing.
+ *
+ * Conversations are copied the same way and capped: a window needs the tail of
+ * an answer, not every byte of it, and this document is rewritten on a timer.
  */
-export function buildMenubarState({ environments, preview, now = Date.now() }) {
+export function buildMenubarState({ environments, preview, chats, now = Date.now() }) {
   const failed = preview?.ok === false;
   const sessions = (failed ? [] : (preview?.sessions ?? [])).map((session) => ({
     key: session.key ?? null,
@@ -102,6 +121,7 @@ export function buildMenubarState({ environments, preview, now = Date.now() }) {
     cpuPercent: session.cpuPercent ?? null,
     rssKb: session.rssKb ?? null,
     resumeCommand: session.resumeCommand ?? null,
+    canChat: session.canChat === true,
     pending: session.pending ?? null,
   }));
   return {
@@ -113,19 +133,83 @@ export function buildMenubarState({ environments, preview, now = Date.now() }) {
     sessions,
     // An unreachable machine is stated, never drawn as an empty one.
     error: failed ? (preview.error ?? "the preview failed") : null,
+    chats: openChats(chats),
   };
 }
+
+/**
+ * The open conversations, trimmed for the wire.
+ *
+ * Nothing here is invented: `messages` is a fold of the view session's own log
+ * and `options` are the agent's own, so the window offers exactly what the panel
+ * would offer for the same decision.
+ */
+export function openChats(chats) {
+  return (Array.isArray(chats) ? chats : []).map((chat) => ({
+    key: chat.key ?? null,
+    title: chat.title ?? null,
+    agent: chat.agent ?? null,
+    agentLabel: chat.agentLabel ?? null,
+    environment: chat.environment ?? null,
+    sessionId: chat.sessionId ?? null,
+    cwd: chat.cwd ?? null,
+    resumeCommand: chat.resumeCommand ?? null,
+    busy: chat.busy === true,
+    messages: (Array.isArray(chat.messages) ? chat.messages : []).slice(-CHAT_LINE_LIMIT).map((message) => ({
+      role: message?.role ?? "assistant",
+      text: truncate(message?.text, CHAT_TEXT_LIMIT),
+    })),
+    pending: (Array.isArray(chat.pending) ? chat.pending : []).map((entry) => ({
+      id: entry?.id ?? null,
+      expiresAt: entry?.expiresAt ?? null,
+      toolCall: {
+        title: entry?.toolCall?.title ?? null,
+        kind: entry?.toolCall?.kind ?? null,
+      },
+      options: (Array.isArray(entry?.options) ? entry.options : [])
+        .filter((option) => typeof option?.optionId === "string")
+        .map((option) => ({
+          optionId: option.optionId,
+          name: option.name ?? option.optionId,
+          kind: option.kind ?? null,
+        })),
+    })),
+  }));
+}
+
+function truncate(text, limit) {
+  const value = typeof text === "string" ? text : "";
+  return value.length <= limit ? value : `${value.slice(0, limit)}…`;
+}
+
+/** What a parsed command must carry, and which actions exist at all. */
+const COMMAND_FIELDS = {
+  refresh: [],
+  environment: ["id"],
+  "chat-open": ["key"],
+  "chat-stop": ["key"],
+  "chat-prompt": ["key", "text"],
+  "chat-permission": ["key", "id"],
+};
 
 /** A parsed command, or null for anything malformed. */
 export function validMenubarCommand(raw) {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const action = raw.action;
-  if (action !== "environment" && action !== "refresh") return null;
+  const fields = COMMAND_FIELDS[raw.action];
+  if (fields === undefined) return null;
   const seq = Number(raw.seq);
   if (!Number.isFinite(seq)) return null;
-  const id = typeof raw.id === "string" && raw.id !== "" ? raw.id : null;
-  if (action === "environment" && id === null) return null;
-  return { seq, action, id };
+  const command = { seq, action: raw.action };
+  for (const field of fields) {
+    const value = raw[field];
+    if (typeof value !== "string" || value === "") return null;
+    command[field] = value;
+  }
+  // Present but empty is meaningful for exactly one field: answering a decision
+  // with no option id is how a surface says "refuse", and the permission op
+  // already treats it that way. Everywhere else an absent field stays absent.
+  if (raw.action === "chat-permission" && typeof raw.optionId === "string") command.optionId = raw.optionId;
+  return command;
 }
 
 /** The helper's pending command, or null when there is none or it is unreadable. */
@@ -251,6 +335,35 @@ export function spawnMenubarHelper(binary, dir, hostPid, paths) {
 }
 
 /**
+ * Every command the helper can send, as the op call it becomes.
+ *
+ * This is the whole bridge surface, and it is deliberately the *same* ops the
+ * panel calls: the menu bar is a second client of the ACP mechanism, not a
+ * second implementation of it. A missing entry means an action nobody wired,
+ * which is better than one nobody can trace.
+ */
+const COMMAND_OPS = {
+  environment: (command) => ({ op: "environment", action: "set", id: command.id }),
+  refresh: () => null,
+  "chat-open": (command) => ({ op: "chat", action: "open", key: command.key }),
+  "chat-stop": (command) => ({ op: "chat", action: "stop", key: command.key }),
+  "chat-prompt": (command) => ({ op: "chat", action: "prompt", key: command.key, text: command.text }),
+  "chat-permission": (command) => ({
+    op: "chatPermission",
+    action: "answer",
+    key: command.key,
+    id: command.id,
+    optionId: command.optionId ?? "",
+  }),
+};
+
+/** The op call for one command; null when it needs no call at all. */
+export function payloadFor(command) {
+  const build = COMMAND_OPS[command?.action];
+  return build === undefined ? null : build(command);
+}
+
+/**
  * Publish, consume, repeat — until the returned dispose is called.
  *
  * `deps` exists so a test can drive the whole loop with a fake dispatcher and a
@@ -278,6 +391,8 @@ export function startMenubar(ctx, config, deps = {}) {
   let publishing = false;
   let switching = false;
   let lastSeq = 0;
+  /** How many conversations are open, which is what sets the publish cadence. */
+  let openCount = 0;
 
   const report = (reason) => {
     if (typeof onProblem === "function") onProblem(reason);
@@ -289,7 +404,12 @@ export function startMenubar(ctx, config, deps = {}) {
     try {
       const environments = typeof environmentInfo === "function" ? environmentInfo() : null;
       const preview = typeof dispatch === "function" ? await dispatch({ op: "preview" }, ctx) : null;
-      await writeMenubarState(paths, buildMenubarState({ environments, preview, now: Date.now() }));
+      // The same ops the panel uses for a live conversation: `read` folds the
+      // view session's own log, so the window cannot disagree with the chat box.
+      const live = typeof dispatch === "function" ? await dispatch({ op: "chat", action: "read" }, ctx) : null;
+      const chats = live?.ok === true ? live.chats : [];
+      openCount = Array.isArray(chats) ? chats.length : 0;
+      await writeMenubarState(paths, buildMenubarState({ environments, preview, chats, now: Date.now() }));
     } catch (error) {
       // Writing the failure keeps the menu honest: it says the environment is
       // unusable instead of freezing on the last good numbers.
@@ -306,6 +426,21 @@ export function startMenubar(ctx, config, deps = {}) {
     } finally {
       publishing = false;
     }
+  };
+
+  /**
+   * Publish again, sooner while a conversation is open.
+   *
+   * A self-rescheduling timeout rather than an interval, because the right
+   * cadence changes with the state: 2 seconds is fine for a row of numbers, and
+   * far too slow for a reply someone is waiting to read.
+   */
+  const scheduleState = () => {
+    if (stopped) return;
+    const delay = openCount > 0 ? settings.chatIntervalMs : settings.stateIntervalMs;
+    stateTimer = setTimeout(() => {
+      void publish().then(scheduleState, scheduleState);
+    }, delay);
   };
 
   const pollCommand = async () => {
@@ -325,15 +460,16 @@ export function startMenubar(ctx, config, deps = {}) {
     lastSeq = command.seq;
     switching = true;
     try {
-      if (command.action === "environment" && typeof dispatch === "function") {
-        await dispatch({ op: "environment", action: "set", id: command.id }, ctx);
-      }
+      const payload = payloadFor(command);
+      if (payload !== null && typeof dispatch === "function") await dispatch(payload, ctx);
     } catch (error) {
       report(`menu bar command failed: ${String(error?.message ?? error)}`);
     } finally {
       switching = false;
     }
-    if (command.action === "environment") void publish();
+    // Every command is answered by a fresh snapshot: the window that asked for
+    // it should not have to wait out the whole interval to see the effect.
+    void publish();
   };
 
   const begin = async () => {
@@ -346,10 +482,7 @@ export function startMenubar(ctx, config, deps = {}) {
       }
       if (stopped) return;
       child = launch(helper.binary, dir, process.pid, paths);
-      void publish();
-      stateTimer = setInterval(() => {
-        void publish();
-      }, settings.stateIntervalMs);
+      void publish().then(scheduleState, scheduleState);
       commandTimer = setInterval(() => {
         void pollCommand();
       }, settings.commandIntervalMs);
@@ -362,7 +495,7 @@ export function startMenubar(ctx, config, deps = {}) {
 
   return () => {
     stopped = true;
-    if (stateTimer !== null) clearInterval(stateTimer);
+    if (stateTimer !== null) clearTimeout(stateTimer);
     if (commandTimer !== null) clearInterval(commandTimer);
     if (child !== null) {
       try {

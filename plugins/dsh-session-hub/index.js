@@ -2576,6 +2576,9 @@ async function dispatch(payload, ctx) {
         // inside this one, and a cmux-latched session may have no live row.
         cpuPercent: card.process?.cpuPercent ?? null,
         rssKb: card.process?.rssKb ?? null,
+        // Whether this row can be answered at all: an agent with no ACP server
+        // cannot be replied to, and a surface that offered it would be lying.
+        canChat: card.ways?.some((way) => way.id === "chat") === true,
         tokens: reading?.tokens ?? null,
         model: reading?.model ?? null,
         models: reading?.models ?? null,
