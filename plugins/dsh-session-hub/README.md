@@ -162,7 +162,23 @@ SessionNotification  sessionId* · update*
 
 **只过 stdio**：本地不设 `cwd`（远端路径在本机不存在），`env` 只是透传。
 
-`test/ssh.mjs` 钉那串词怎么拼（含空格与引号的地狱路径、五个敌意 payload 真的交给 `/bin/sh` 跑一遍验往返）；`test/chat-remote.mjs` 把假 `ssh` 放到 `PATH` 上——远端命令在本机执行——断言**发过去的正是那串词**、server 真的起来了、以及**它问的权限问题回到了这台机器的面板上**。
+`test/ssh.mjs` 钉那串词怎么拼（含空格与引号的地狱路径、五个敌意 payload 真的交给 `/bin/sh` 跑一遍验往返，以及 `dsh acp` 那串词逐字到达）；`test/chat-remote.mjs` 把假 `ssh` 放到 `PATH` 上——远端命令在本机执行——断言**发过去的正是那串词**、server 真的起来了、以及**它问的权限问题回到了这台机器的面板上**。
+
+### DSH 自己也有一条：`npx @deepseek-ai/dsh@<版本> acp`
+
+五家里原来只有 DSH **没有** ACP 声明，理由是「DSH agent 就是这个进程，另起一个进程接不到它」——这话仍然对，但**远端**的处境不一样：那边没有 DSH 窗口可以交回去，只读存储是这个面板唯一能做的事，所以「另起一个 DSH 去续那条会话」是**唯一**能真正干活的路。现在声明成：
+
+```js
+acp: { command: "npx", args: ["-y", "--package=@deepseek-ai/dsh@0.2.0-rc.2", "dsh", "acp"] }
+```
+
+三点必须是清楚的：
+
+- **它是 DSH 的 `acp` profile**（`@deepseek-ai/dsh-acp-app` + `dsh-base`），官方文档自称 *automation-only*，并且「省略交互式 UI」——`stdout` 整条留给 ACP。版本**钉死**，因为它续写的是那个版本的存储格式。
+- **它是第二个 DSH 进程，不是活着的那条 agent**。它按 session id 从存储续（`session/load(<原生 id>)`），拿到的是**记录**，不是正在跑的那一轮；而且**不重放 transcript**（官方限制里写明），所以视图刚开始是空的，说一句话它才开口。本机仍然优先用 DSH 窗口。
+- **第一次点会慢**：`npx` 要下载 DSH 本身，`dsh acp` 还要用 pnpm 在那个 `~/.dsh/profiles/acp` 里装 profile。所以 `initialize` 有自己的时钟（`initializeTimeoutMs`，默认 180 s），握手之后的请求仍是严格的 30 s——**冷启动不是卡住**，两者不能用同一个 deadline 判。
+
+顺带把「起不来」的原因也带回来了：进程退出时，请求的报错会附上远侧 **stderr 的第一行**（`the agent exited (127 — zsh: command not found: dsh) during initialize`）。原先只有 `exited (127)`，人拿着它没法做事。
 
 ### 权限问在面板上，不问 DSH 的审批服务
 
@@ -1264,7 +1280,7 @@ ctx.inject(["sidebarRightTabs"], (scoped) => {
 ## 测试
 
 ```sh
-node test/acp.mjs      # ACP 内核：握手、流式顺序、权限往返、两条 deadline
+node test/acp.mjs      # ACP 内核：握手、流式顺序、权限往返、冷启动不算卡住、报错带回 stderr
 node test/ssh.mjs      # 远端启动器拼出来的那串词（真交给 /bin/sh 跑一遍）
 node test/chat-remote.mjs  # 假 ssh 把远端搬到本机：ACP 真的从远端起来，权限问题回到面板
 node test/chat-op.mjs  # chat op 的全部状态机：开/说/停、权限队列与越权拒绝

@@ -13,6 +13,11 @@ import { createInterface } from "node:readline";
 
 const out = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 
+// A cold start, on demand: `npx` downloading itself, or DSH installing its own
+// profile, both mean `initialize` answers long after the process was spawned.
+// Argv rather than a prompt text, because it has to happen before any prompt.
+const SLOW_INITIALIZE_MS = process.argv.includes("--slow-initialize") ? 900 : 0;
+
 let nextId = 1000;
 const pending = new Map();
 const request = (method, params) =>
@@ -51,7 +56,10 @@ lines.on("line", async (line) => {
 
   if (message.method === "initialize") {
     // Echo the negotiated version so a test can see what the client asked for.
-    reply({ protocolVersion: message.params.protocolVersion, agentCapabilities: { loadSession: true } });
+    setTimeout(
+      () => reply({ protocolVersion: message.params.protocolVersion, agentCapabilities: { loadSession: true } }),
+      SLOW_INITIALIZE_MS,
+    );
     return;
   }
 
@@ -97,6 +105,13 @@ lines.on("line", async (line) => {
       });
       reply({ stopReason: "end_turn", answer });
       return;
+    }
+
+    if (asked === "complain") {
+      // A launch that never got far enough to speak the protocol: the reason is
+      // on stderr and nowhere else, so the client has to carry it back.
+      process.stderr.write("fake agent: cannot start without SOMETHING\n");
+      process.exit(3);
     }
 
     if (asked === "no-answer") {

@@ -12,6 +12,8 @@
 
 import { execFileSync } from "node:child_process";
 import { acpRemoteCommand, shq, sshAcpSpawner } from "../ssh.js";
+import dshAdapter from "../sources/dsh.js";
+import { acpCommandFor } from "../ops/chat.js";
 
 let checks = 0;
 const problems = [];
@@ -40,6 +42,25 @@ const command = acpRemoteCommand("/home/zakl/zakl_jvs", "npx", ["-y", "--package
   check(script.includes("'--package=@agentclientprotocol/claude-agent-acp@0.85.1'"), "every argv element is its own quoted word");
   check(script.endsWith("'claude-agent-acp'"), `the executable is last: ${script.slice(-40)}`);
   console.log(`  command: ${command.slice(0, 72)}…`);
+}
+
+/* ---- DSH's own server, on the other side ---------------------------- */
+{
+  // The declaration read from the adapter, not retyped: this is the word that
+  // reaches a machine with no DSH on its PATH, and it has to be the `acp` profile
+  // of the DSH this plugin targets. Pinned as a whole, because a typo here is a
+  // launch that fails on someone else's computer.
+  const declaration = acpCommandFor(dshAdapter, {});
+  check(declaration !== null, "DSH must declare an ACP server for this to be worth testing");
+  const remote = acpRemoteCommand("/home/zakl/zakl_jvs", declaration.command, declaration.args);
+  const script = unquote(remote.slice('exec "$SHELL" -lc '.length));
+  check(script !== null, "DSH's server travels as one quoted word like any other");
+  check(
+    script.includes("'npx' '-y' '--package=@deepseek-ai/dsh@0.2.0-rc.2' 'dsh' 'acp'"),
+    `the pinned npx word must arrive intact: ${script.slice(-90)}`,
+  );
+  check(script.startsWith("cd '/home/zakl/zakl_jvs' && exec "), "and run in that machine's workspace, not this one");
+  console.log("  dsh: npx dsh acp arrives over ssh, pinned and quoted");
 }
 
 /* ---- quoting that has to survive a round trip ----------------------- */

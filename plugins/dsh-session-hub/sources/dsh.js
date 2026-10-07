@@ -141,6 +141,24 @@ export default defineAdapter({
   // A DSH session is opened in the DSH UI, not by launching anything.
   clientOwned: true,
   resumeCommand: () => null,
+  /**
+   * DSH's own ACP server — the `acp` profile the CLI ships.
+   *
+   * Declared so a session on another machine can be driven from here: over there
+   * there is no DSH window to hand it to, and reading its store is all this panel
+   * could do otherwise. Started through `npx` for the same reason the other four
+   * are — the command exists wherever node does, rather than only where somebody
+   * remembered to install DSH. The version is pinned to the one this plugin is
+   * built against, because the session store it resumes is that version's format.
+   *
+   * What it is *not*: the live agent. A DSH agent is this process
+   * (`liveness: "registry"`), so `dsh acp` is a second DSH process that resumes
+   * the session from the store — the record, not the running turn. Locally the
+   * DSH window is still the better client; the app says as much about this
+   * profile ("automation-only … omits interactive UI features"), and it is why
+   * the chat way is offered but the window is not taken away.
+   */
+  acp: { command: "npx", args: ["-y", "--package=@deepseek-ai/dsh@0.2.0-rc.2", "dsh", "acp"] },
   root: () => join(dshHome(), "sessions"),
   // DSH keeps its provider keys here, so the body is marked sensitive: the panel
   // asks before putting a credential on screen.

@@ -97,6 +97,13 @@ export function connectAcp(options) {
     // never replied — no result, no error. Waiting on that is what a person sees
     // as a frozen panel.
     timeoutMs = 30000,
+    // `initialize` is the cold start, and a cold start is not a hung agent: the
+    // command may have to download itself (`npx`) and install its own profile
+    // before it can say a word. DSH's own server does exactly that on a machine
+    // that has never run it, and judging that by the handshake clock made the
+    // first click fail and the second one work, which reads as a bug. Everything
+    // *after* initialize is a live agent, and keeps the strict deadline.
+    initializeTimeoutMs = 180000,
     // A *turn*, though, is not a handshake. The agent may work for minutes, and
     // it spends part of that time waiting for the person: a permission prompt is
     // answered here, by hand. Judging that against the handshake deadline is how
@@ -231,15 +238,25 @@ export function connectAcp(options) {
     }
   });
   child.stderr?.setEncoding?.("utf8");
+  // The first thing a server says, kept small and unparsed. When a launch fails,
+  // the reason is in there and nowhere else — `zsh: command not found: dsh` on a
+  // machine that has no DSH, or the npm error of a download that did not happen.
+  // Reporting only "exited (127)" leaves a person with nothing to act on; the
+  // first line is exactly what they would have seen in a terminal.
+  let stderrHead = "";
   child.stderr?.on("data", (chunk) => {
-    for (const listener of listeners.stderr) listener(String(chunk));
+    const text = String(chunk);
+    if (stderrHead.length < 400) stderrHead += text;
+    for (const listener of listeners.stderr) listener(text);
   });
 
   const onExit = (code, signal) => {
     closed = true;
+    const firstLine = stderrHead.split("\n").map((line) => line.trim()).find((line) => line !== "") ?? "";
+    const why = firstLine === "" ? `${signal ?? code}` : `${signal ?? code} — ${firstLine.slice(0, 200)}`;
     // Every in-flight request dies with the process. Leaving them pending would
     // hang the caller on an agent that is no longer there.
-    for (const [, entry] of pending) entry.reject(new Error(`the agent exited (${signal ?? code}) during ${entry.method}`));
+    for (const [, entry] of pending) entry.reject(new Error(`the agent exited (${why}) during ${entry.method}`));
     pending.clear();
     for (const listener of listeners.exit) listener({ code, signal });
   };
@@ -269,13 +286,17 @@ export function connectAcp(options) {
       };
     },
 
-    /** The handshake. Everything else waits on this. */
+    /** The handshake. Everything else waits on this — and it may be a cold start. */
     initialize(clientInfo = { name: "dsh-session-hub", version: "0.0.0" }) {
-      return request(AGENT_METHOD.initialize, {
-        protocolVersion: PROTOCOL_VERSION,
-        clientCapabilities: {},
-        clientInfo,
-      });
+      return request(
+        AGENT_METHOD.initialize,
+        {
+          protocolVersion: PROTOCOL_VERSION,
+          clientCapabilities: {},
+          clientInfo,
+        },
+        initializeTimeoutMs,
+      );
     },
     authenticate(methodId) {
       return request(AGENT_METHOD.authenticate, { methodId });

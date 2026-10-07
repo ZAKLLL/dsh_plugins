@@ -125,6 +125,29 @@ const start = (options = {}) =>
   await new Promise((resolve) => setTimeout(resolve, 120));
 }
 
+/* ---- a cold start is not a hung agent ------------------------------- */
+{
+  // `npx` downloading itself, or DSH installing its own profile, means the first
+  // `initialize` answers long after the process was spawned. Judging that by the
+  // handshake clock made the first click fail and the second one work, which
+  // reads as a bug — so the two clocks are separate, and this pins it.
+  const acp = start({ args: [FAKE, "--slow-initialize"], timeoutMs: 150, initializeTimeoutMs: 5000 });
+  const handshake = await acp.initialize();
+  check(handshake.protocolVersion === PROTOCOL_VERSION, "a cold start must survive the handshake clock");
+  // And the strict clock is still strict afterwards: the very next request is a
+  // live agent again.
+  let rejected = null;
+  try {
+    await acp.loadSession("existing-session-1", "/tmp/selftest-workspace");
+  } catch (error) {
+    rejected = error;
+  }
+  check(rejected === null, "and the requests after it must be answered normally");
+  console.log("  deadline: a cold start gets its own clock, the rest stays strict");
+  acp.stop();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+}
+
 /* ---- a request that never answers must not hang its caller ---------- */
 {
   // Measured against a real server: `session/load` on an agent that wants
@@ -182,6 +205,27 @@ const start = (options = {}) =>
   }
   check(rejected !== null, "a request after the agent is gone must reject, not hang");
   console.log("  shutdown: a request against a dead agent rejects");
+}
+
+/* ---- a launch that died says why ------------------------------------ */
+{
+  // A missing command, a failed download, a rejected login: the reason is on the
+  // server's stderr and nowhere else. "exited (3)" alone leaves a person with
+  // nothing to act on, so the first line travels with the error.
+  const acp = start();
+  await acp.initialize();
+  let rejected = null;
+  try {
+    await acp.prompt("new-1", "complain");
+  } catch (error) {
+    rejected = error;
+  }
+  check(rejected !== null, "a server that dies mid-turn must reject the request");
+  check(
+    /cannot start without SOMETHING/.test(String(rejected?.message)),
+    `and repeat what it said: ${rejected?.message}`,
+  );
+  console.log("  stderr: a failed launch carries its own reason back");
 }
 
 console.log("");

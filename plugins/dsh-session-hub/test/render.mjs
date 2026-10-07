@@ -327,6 +327,16 @@ let answerAsRemote = false;
 
 const openedChatKeys = new Set();
 
+/**
+ * Every `open` op the client sent, in order.
+ *
+ * The local/remote question ("does this click go to the Host, or is it taken
+ * here?") is a question about what was *asked*, so it is asserted on this rather
+ * than on the toast text: the toast lives in a component whose cells the stub
+ * keeps, which makes a second read of it a read of the first.
+ */
+const openCalls = [];
+
 const stubFetch = async (url, init) => {
   if (String(url).includes("/api/session-hub")) {
     const payload = (() => {
@@ -351,6 +361,7 @@ const stubFetch = async (url, init) => {
         problems: [],
       });
     }
+    if (payload.op === "open") openCalls.push(payload);
     if (payload.op === "open" && answerOpenAsCommand !== null && payload.launch !== true) {
       return Response.json({ ok: true, kind: "terminal-command", command: answerOpenAsCommand, cwd: "/tmp", sessionId: "s" });
     }
@@ -1338,20 +1349,35 @@ async function findDshRow() {
   return { tree, button: dshOpenButton(tree.tree) };
 }
 
-const clickAndRead = async (node) => {
-  node.props.onClick();
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  return hostElements(render(SidebarTab, { sessionId: "selftest", inputActions: null }).tree, "sh-toast")
-    .map(textOf)
-    .join(" ");
+// DSH declares its own ACP server too, so its rows now ask which way like every
+// other agent — and the two ways are exactly the two things that exist: drive it
+// over ACP, or hand it to a DSH window (which only a *local* one can do).
+const pickDshWay = async () => {
+  const WayDialog = registered.get("shell.overlay#session-hub-ways");
+  const row = await findDshRow();
+  assert.ok(row.button !== undefined, "a DSH row must offer an open control");
+  row.button.props.onClick({ currentTarget: { getBoundingClientRect: () => ({ left: 240, bottom: 320, width: 22 }) } });
+  const view = render(WayDialog, {});
+  for (const effect of view.effects) {
+    const cleanup = effect();
+    if (typeof cleanup === "function") cleanups.push(cleanup);
+  }
+  const ways = hostElements(view.tree, "sh-way");
+  const ids = ways.map((node) => textOf(node).replace(/^.*?(chat|terminal|app)$/, "$1"));
+  const terminal = ways.find((node) => textOf(node).includes("terminal"));
+  return { ids, terminal };
 };
 
-const localRow = await findDshRow();
-assert.ok(localRow.button !== undefined, "a DSH row must offer an open control");
-const localToast = await clickAndRead(localRow.button);
-assert.ok(
-  localToast.includes("failed"),
-  `on this machine the DSH shortcut is taken (no uiWorkspace here, so it fails): ${JSON.stringify(localToast)}`,
+const localWays = await pickDshWay();
+assert.deepEqual(localWays.ids.slice().sort(), ["chat", "terminal"], `a DSH row offers both ways, got ${JSON.stringify(localWays.ids)}`);
+assert.ok(localWays.terminal !== undefined, "and the window way is one of them");
+const opensBeforeLocal = openCalls.length;
+localWays.terminal.props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 250));
+assert.equal(
+  openCalls.length,
+  opensBeforeLocal,
+  "on this machine the DSH shortcut is taken locally, so the Host is never asked",
 );
 
 // Now answer as a remote environment, and let the bar's effect pick it up.
@@ -1363,20 +1389,19 @@ for (const effect of remoteTree.effects) {
 }
 await new Promise((resolve) => setTimeout(resolve, 250));
 remoteTree = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+assert.ok(remoteTree.tree !== null, "the sidebar must still render on a remote environment");
 
-const remoteRow = await findDshRow();
-assert.ok(remoteRow.button !== undefined, "the DSH row must still offer an open control on a remote environment");
-const remoteToast = await clickAndRead(remoteRow.button);
-assert.ok(
-  !remoteToast.includes("failed"),
-  `a remote environment must NOT take the local DSH shortcut: ${JSON.stringify(remoteToast)}`,
-);
-assert.ok(
-  remoteToast.includes("openNone"),
-  `it must ask the Host instead, which is what knows the machine: ${JSON.stringify(remoteToast)}`,
+const remoteWays = await pickDshWay();
+assert.ok(remoteWays.terminal !== undefined, "the DSH row must still offer an open control on a remote environment");
+remoteWays.terminal.props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 250));
+assert.equal(
+  openCalls.length,
+  opensBeforeLocal + 1,
+  `a remote environment must NOT take the local DSH shortcut — it must ask the Host, which knows the machine: ${JSON.stringify(openCalls.at(-1) ?? null)}`,
 );
 answerAsRemote = false;
-console.log("remote: a DSH session is not opened in the local DSH");
+console.log("remote: a DSH session is not opened in the local DSH; the Host is asked instead");
 
 /* ------------------------------------------------------------------ *
  * A remote session is typed into this window's own terminal
@@ -1394,9 +1419,11 @@ console.log("remote: a DSH session is not opened in the local DSH");
  * real thing did nothing.
  */
 answerOpenAsCommand = `ssh -t 'pro14uu' 'exec "$SHELL" -lic "exec claude --resume abc"'`;
-const terminalRow = await findDshRow();
-assert.ok(terminalRow.button !== undefined, "the DSH row must still offer an open control");
-terminalRow.button.props.onClick();
+// Through the picker, the way a person gets there: the row's open control asks
+// which way, and "in the window's terminal" is the answer a remote one takes.
+const terminalWay = await pickDshWay();
+assert.ok(terminalWay.terminal !== undefined, "the DSH row must still offer an open control");
+terminalWay.terminal.props.onClick();
 await new Promise((resolve) => setTimeout(resolve, 400));
 
 assert.equal(terminalCalls.opened.length, 1, "a terminal tab must be asked for exactly once");

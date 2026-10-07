@@ -14,6 +14,10 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
+import dshAdapter from "../sources/dsh.js";
+import opencodeAdapter from "../sources/opencode.js";
+import { acpCommandFor, chatTranscript, openWaysFor } from "../ops/chat.js";
+
 // The plugin keeps its own files under this; a scratch directory keeps the test
 // from reading the person's real pins and environment choice.
 process.env.DSH_SESSION_HUB_HOME = await mkdtemp(join(tmpdir(), "dsh-session-hub-chatop-"));
@@ -215,14 +219,50 @@ console.log(`  stop: reported, idempotent, and a closed conversation refuses`);
       session.ways.some((way) => way.id === "terminal"),
       `${session.agent}: a terminal way must exist for every agent, since it is the default plan`,
     );
-    check(
-      !(session.ways.some((way) => way.id === "chat") && session.agent === "dsh"),
-      "dsh has no ACP server, so it must not offer a chat",
-    );
   }
   const codexWays = (codex.ways ?? []).map((way) => way.id);
   check(codexWays.includes("app"), `codex declares a deep link, so its ways must include it: ${codexWays}`);
-  console.log(`  ways: ${codexWays.join(" · ")}`);
+  const dshCard = list.sessions.find((session) => session.agent === "dsh");
+  check(dshCard !== undefined, "the corpus must have a DSH session");
+  check(
+    (dshCard.ways ?? []).some((way) => way.id === "chat"),
+    `DSH ships its own ACP server, so its sessions must offer a chat: ${JSON.stringify(dshCard?.ways)}`,
+  );
+  // The declaration itself, read without the test's override: a panel on another
+  // machine has no `dsh` to find, so it is started the way the other four are.
+  const dshDeclaration = acpCommandFor(dshAdapter, {});
+  check(dshDeclaration?.command === "npx", `DSH's server must start through npx, got ${JSON.stringify(dshDeclaration)}`);
+  check(
+    typeof dshDeclaration?.args?.find((part) => part.startsWith("--package=@deepseek-ai/dsh@")) === "string",
+    "pinned to the DSH this plugin is built against, because that is whose store it resumes",
+  );
+  check(
+    dshDeclaration.args.slice(-2).join(" ") === "dsh acp",
+    `and boot DSH's own acp profile, got ${JSON.stringify(dshDeclaration.args.slice(-2))}`,
+  );
+  // An adapter with no server still has to say so, which is what keeps this from
+  // becoming a menu of things that cannot work.
+  check(acpCommandFor(opencodeAdapter, {}) === null, "an agent with no ACP server must yield no command");
+  check(
+    !openWaysFor(opencodeAdapter, { key: "opencode:/x" }).some((way) => way.id === "chat"),
+    "and must not be offered a chat",
+  );
+  console.log(`  ways: ${codexWays.join(" · ")} · dsh: chat + terminal`);
+}
+
+/* ---- a DSH session is driven over its own server -------------------- */
+{
+  // Over the fake server (the override above), but through the real op: this is
+  // the path a session on another machine takes, end to end.
+  const dshCard = list.sessions.find((session) => session.agent === "dsh");
+  const dsh = await call({ op: "chat", action: "open", key: dshCard.key });
+  check(dsh.ok === true, `a DSH session must open a conversation: ${JSON.stringify(dsh).slice(0, 300)}`);
+  check(dsh.acpSessionId === dshCard.sessionId, "resuming by the DSH session id, which is what the server lists");
+  const turn = await call({ op: "chat", action: "prompt", key: dshCard.key, text: "hello there" });
+  check(turn.ok === true && turn.stopReason === "end_turn", `and it must answer a turn: ${JSON.stringify(turn).slice(0, 200)}`);
+  const closed = await call({ op: "chat", action: "stop", key: dshCard.key });
+  check(closed.ok === true && closed.stopped === true, "and close it again");
+  console.log(`  dsh: opened over its own server, answered, closed`);
 }
 
 /* ---- choosing a way, rather than falling through -------------------- */
@@ -243,16 +283,59 @@ const createdBeforeRefusals = created.length;
 const unknown = await call({ op: "chat", action: "open", key: "no-such-session" });
 check(unknown.ok === false && /unknown session/.test(unknown.error), `an unknown key must be refused: ${unknown.error}`);
 
-// `dsh` has no ACP server — that is a fact about the agent, and the message has
-// to say so rather than failing somewhere further in.
-const dshCard = list.sessions.find((session) => session.agent === "dsh");
-if (dshCard !== undefined) {
-  const noServer = await call({ op: "chat", action: "open", key: dshCard.key });
-  check(noServer.ok === false, "an agent with no ACP server must be refused");
+// An agent that declares no server is still refused by name, not by falling over
+// somewhere further in. Only reachable when the corpus has such an adapter.
+const serverless = list.sessions.find((session) => !(session.ways ?? []).some((way) => way.id === "chat"));
+if (serverless !== undefined) {
+  const noServer = await call({ op: "chat", action: "open", key: serverless.key });
+  check(noServer.ok === false, `an agent with no ACP server must be refused: ${serverless.agent}`);
   check(/no ACP server/.test(String(noServer.error)), `and say why: ${noServer.error}`);
-  console.log(`  refusal: agent without a server → ${noServer.error}`);
+  console.log(`  refusal: ${serverless.agent} without a server → ${noServer.error}`);
 }
 check(created.length === createdBeforeRefusals, "a refused open must not create a session");
+
+/* ---- reading a conversation back ------------------------------------- */
+// The menu bar window renders this fold, and what it shows must be what the
+// panel shows — both come from the same view session, and this is the function
+// that decides what "showing" means.
+const folded = chatTranscript({
+  events: [
+    { type: "turn/start", data: {} },
+    { type: "user/message", data: { content: [{ type: "text", text: "接着写" }] } },
+    { type: "assistant/message", data: { message: { content: [{ type: "reasoning", text: "思考中" }] } } },
+    { type: "assistant/message", data: { message: { content: [{ type: "text", text: "好" }] } } },
+    { type: "tool/call", data: { name: "bash" } },
+    { type: "tool/result", data: { error: { name: "bash" } } },
+  ],
+});
+check(folded.length === 4, `a transcript folds to one line per event worth showing: ${JSON.stringify(folded)}`);
+check(folded[0]?.role === "user" && folded[0]?.text === "接着写", "the person's turn comes first");
+check(folded[1]?.text === "好", `reasoning is not shown in a menu bar window: ${JSON.stringify(folded[1])}`);
+check(folded[2]?.role === "tool" && folded[2]?.text === "bash", "a tool call is one line");
+check(folded[3]?.text === "✗ bash", "and a failed tool says so");
+check(chatTranscript({ events: [] }).length === 0, "an empty conversation is empty, not a throw");
+check(chatTranscript(undefined).length === 0, "and so is a missing one");
+
+const readOpened = await call({ op: "chat", action: "open", key: codex.key });
+check(readOpened.ok === true, `a conversation must open for the read check: ${readOpened.error}`);
+await call({ op: "chat", action: "prompt", key: codex.key, text: "读一下" });
+const read = await call({ op: "chat", action: "read", key: codex.key });
+check(read.ok === true, "read must answer ok");
+check(read.chats.length === 1, `and report exactly the open conversation: ${read.chats.length}`);
+check(read.chats[0].key === codex.key, "named by the session key the menu bar knows");
+check(read.chats[0].sessionId === readOpened.sessionId, "with the DSH session it renders in");
+check(read.chats[0].cwd === codex.cwd, "and the working directory the window can copy");
+check(
+  read.chats[0].messages.some((line) => line.text === "读一下"),
+  `including the turn that was just sent: ${JSON.stringify(read.chats[0].messages)}`,
+);
+check(read.chats[0].busy === false, "and not claiming to be busy once the turn is done");
+const readAll = await call({ op: "chat", action: "read" });
+check(readAll.chats.some((chat) => chat.key === codex.key), "a read with no key reports every open conversation");
+const readClosed = await call({ op: "chat", action: "read", key: "claude:/not/open" });
+check(readClosed.chats.length === 0, "and an unopened key is simply absent, not an error");
+await call({ op: "chat", action: "stop", key: codex.key });
+console.log("  read: the conversation folds back out of its own view session");
 
 console.log("");
 if (problems.length > 0) {
