@@ -113,7 +113,7 @@ DSH 的聊天框                                            ← GUI
 | 结论 | 证据 |
 | --- | --- |
 | **原生会话 id 就是 ACP 的会话 id** | `session/list` 返回的 `sessionId` 与本插件从原生存储读到的**逐字节相同**，还带 `cwd` / `title` / `updatedAt` |
-| **`session/load(<原生 id>)` 成功** | codex-acp 返回了 models 列表而不是错误 |
+| **`session/resume(<原生 id>)，原生 id 就是存储里的目录名——实测一致` 成功** | codex-acp 返回了 models 列表而不是错误 |
 | **`codex-acp` 不需要显式认证** | 它声明了 `api-key` / `chat-gpt`，但 `session/new`、`session/load`、`prompt` **直接可用**——复用了机器上已有的 codex 登录 |
 | **`pi-acp` 需要认证**，且**不报错而是不回应** | 它声明 `pi_terminal_login`（type `terminal`），然后 `session/new` / `session/load` **永远不回复** |
 | **scoped 包必须写成 `--package=<pkg> <bin>`** | 裸形式（`npx -y @scope/pkg`）以 `sh: codex-acp: command not found` 结束 |
@@ -184,7 +184,6 @@ acp: {
 - **同一个会话不能有两个写者**。那台机器上的 DSH 正开着这条会话时，`resume` 会回 `Internal error — session "…" is already owned by an active write handle`（实测：envy13 上跑着 `dsh web`，它手里的会话全都被这样挡回来）。这是对的，也是必须让人看见的——所以 JSON-RPC 错误里的 `data.details` 现在会拼进面板显示的那句话里，否则只有一句没法下手的 `Internal error`。
 - **它要有自己能看见的模型凭据**。凭据查找顺序是「启动环境 → 存储文件 → 项目 `.env` → `$DSH_HOME/.env`」（`dsh-credentials-local` 的文档），而远端启动走的是 `exec "$SHELL" -lc`——**login 但非交互**，所以 `.zshrc` 里 export 的 key 它看不到（要放 `.zshenv`/`.zprofile`）。实测 envy13 上 `~/.dsh/.credentials.yaml` 里只有 `client-connection/browser-session` 与 `SELFBMC_API_KEY`，没有 `DEEPSEEK_API_KEY`，于是那一轮回了 `no API key for provider route "deepseek-official"`。
 - **第一次点会慢，而且是分钟级**：`npx` 要先把 DSH 拉下来（**实测 4m39s**，冷 npm cache），`dsh acp` 还要用 pnpm 在 `~/.dsh/profiles/acp` 里装 profile。装好之后同一台机器上握手到 `session/resume` 只要 **2.7 s**（envy13 实测）。所以 `initialize` 有自己的时钟，握手之后的请求仍是严格的 30 s——**冷启动不是卡住**，两者不能用同一个 deadline 判。这个时钟是**声明自己的**（`acp.coldStartMs`）：其它四家是薄壳、几秒就位，默认 180 s；DSH 声明 10 分钟。等待期间打开方式面板上有一行「正在启动 agent……那台机器上第一次跑可能要几分钟」，否则几秒钟后它就只是一个禁用按钮，看着像坏了。
-
 - **DSH 的 CLI 需要 `import.meta.main`，而它在旧 Node 上是「静默消失」**：`dsh` 的入口是 `if (import.meta.main) await runCli()`，Node 22.16 里这个值是 `undefined` → **退出码 0、一个字都不打印**。从这一侧看，它和「agent 卡住了」完全一样。所以声明外面套了一层**特性探测**（不是猜版本号：直接问运行时），探测不过就用 `exit 127` 报出实际版本——本机 homebrew 的 `node@22.16.0` 就是这样被挡住的，envy13 的 `v25.6.1` 直接过。DSH 桌面版自己带的是 Node 24.18.1（Electron 的 `ELECTRON_RUN_AS_NODE`），所以**应用里**的 DSH 从来不受影响。
 
 顺带把「起不来」的原因也带回来了：进程退出时，请求的报错会附上远侧 **stderr 的第一行**（`the agent exited (127 — dsh acp needs a Node with import.meta.main …: found v22.16.0) during initialize`）。原先只有 `exited (127)`，人拿着它没法做事。
