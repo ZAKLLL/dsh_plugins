@@ -7,6 +7,7 @@
 - **「在 cmux 继续」/「在 DSH 打开」**：非 DSH 会话用 `cmux new-workspace` 按它自己的 resume 命令唤起；DSH 会话直接在 DSH 里打开。
 - **按项目分组、可收起**；**运行中的会话有实时绿点**。
 - **配置文件**：每个 agent 自己的配置（`settings.json` / `config.toml` / `.credentials.yaml` …）就地读、就地改，本机和远端同一套。
+- **macOS 菜单栏**：面板不开也能一眼看到运行中的会话数和每个会话的 CPU / 内存，并可以从菜单栏切环境。
 
 面向的场景是：**你同时用多个 agent、跨很多项目干活，会话散落在各家的私有目录里**。这个插件负责收集与归一，至于「这个历史该怎么读、怎么接」——交给 agent 自己判断。
 
@@ -822,6 +823,67 @@ Codex 的索引是**先写临时文件再 rename** 重写的，写到一半被�
 
 ---
 
+## macOS 菜单栏：面板不开也知道谁在跑
+
+面板要开着才看得到。菜单栏这一半是给「不盯着 DSH」用的：状态项上就是**运行中会话数**（有会话在等审批时图标换成 ⚠），下拉是**同一份实时数据**——每条会话的 agent、项目、CPU、内存、运行时长、待审批，末尾是环境切换。
+
+```
+Host 插件 (menubar.js)                     原生助手 (Swift)
+  dispatch({op:"preview"})       ──写──▶   state.json   ──读──▶  NSStatusItem
+  dispatch({op:"environment"})   ◀──写──   command.json ◀──写──  一个菜单项
+```
+
+三个刻意决定：
+
+- **数据只有一个来源**。菜单栏调用的就是面板每 2 秒调的那个 `preview` op，所以两边不可能对「谁在跑」给出不同答案，也不会出现第二套扫描逻辑慢慢和第一套漂移。
+- **切环境走的是 `environment` op**。和面板里点一下完全同一条路径：会被持久化、会走同一个探针、连不上会照样报错。菜单栏不是一个旁路。
+- **原生那半不认识 agent**。它只会画一份 JSON、写一行 JSON；所有知识留在 Node 里，所以能靠断言验证，而不是靠肉眼看菜单。
+
+为什么是文件而不是 HTTP：面板的 `/api` 路由要带签名 cookie（`dsh-auth-*`，由启动时那个 `?token=` 换来）。让一个辅助进程去复刻这套认证，是把一件读得懂的事换成一件要靠时序的事。文件协议没有这个问题，而且助手崩了、命令写坏了，都只表现为「没有变化」。原子写（临时文件 + rename）保证读到的永远是完整文档。
+
+### 打开它
+
+插件里默认**关**。一个装上去就往每个人菜单栏塞图标的插件，属于那种「不看也不生效」的惊喜；而且它真的会起一个进程。在 profile 的 `cordis.patch.yml` 里打开：
+
+```yaml
+- id: session-hub
+  name: dsh-session-hub
+  config:
+    menubar:
+      enabled: true
+      # stateIntervalMs: 2000    # 快照频率，下限 500ms、上限 60s
+      # commandIntervalMs: 500   # 读命令文件的频率，下限 100ms、上限 10s
+```
+
+改完**重启 DSH**（这是 Host 半边）。第一次启动会用系统的 `swiftc` 把 `menubar/SessionHubMenuBar.swift` 编译到 `~/.dsh/session-hub/menubar/SessionHubMenuBar`，之后只在源文件比二进制新时重编译。没装 Xcode 命令行工具的机器会**跳过菜单栏并说明原因**，面板照常工作——缺少工具链不是错误，只是没有菜单栏。
+
+助手读取的目录可以用 `DSH_SESSION_HUB_MENUBAR_DIR` 覆盖（测试就是这么隔离的）。
+
+### 生命周期：跟着 DSH，不落地
+
+助手是 **Host 进程的子进程**，启动参数里带着宿主 pid；它每秒检查一次那个 pid，宿主没了就自己退出。插件被 dispose（热重载、退出）时会 `kill` 它。所以既**不会出现两个菜单栏图标**，也**不会在 DSH 退出后留下孤儿**。没有 LaunchAgent、没有登录项、没有装进 `/Applications` 的任何东西；不想要了，删掉那段 config 即可，系统里没有残留。
+
+### 菜单里有什么
+
+| 位置 | 内容 |
+| --- | --- |
+| 状态项 | 运行中的会话数；有会话在等审批时图标换成 ⚠ |
+| 表头 | `运行中 N · 当前环境`，第二行是快照时间——用来判断菜单是不是冻住了 |
+| 每条会话 | 第一行标题（待审批前缀 ⚠），第二行 `agent · 项目 · CPU · 内存 · 运行时长 · 等确认 xxx` |
+| 会话子菜单 | 复制续接命令 / 复制工作目录 / PID |
+| 环境 | 单选列表，当前环境打勾；点一下等价于面板里切一次 |
+| 底部 | 立即刷新 / 打开 DSH / 退出菜单栏 |
+
+> 环境不可达时，菜单**不会**显示成「0 个会话」：表头下面直接写「当前环境不可用」和原因。这是这个插件到处都在守的同一条规矩——**坏了就是坏了，绝不画成空的**。
+
+### 测的是什么
+
+`node test/menubar.mjs` 两边都测。Node 这边用假的 dispatcher 和假的 spawner 跑完整循环：发布、切环境、刷新、过期命令被消费而不是被反复重读、dispose 真的杀掉助手并停掉轮询。Swift 那边**真的编译、真的运行**，用 `--dump` 把它会画出来的菜单打印成文本再逐条断言（状态项图标、表头、两行会话、环境打勾）。
+
+`--dump` 就是为这个加的：没有它，这一半唯一的验证方式是一双盯着菜单栏的眼睛，而那种验证会腐烂——测试套件里没人会去做。
+
+---
+
 ## 用原 agent 打开：顺序由 adapter 声明
 
 **切换顺序是 adapter 的，传输方式是宿主的。** adapter 声明一个**有序计划**，宿主逐步执行：
@@ -1105,6 +1167,9 @@ dsh-session-hub/
 ├── host.js             # 一台机器能做什么：exec / invocation / processes / cwdOf（本机与远端两个实现）
 ├── ssh.js              # ssh 调用怎么拼：shq() 引号、Buffer 不解码、bracketed() 探针哨兵
 ├── environments.js     # 有哪些环境、读 ~/.ssh/config、探活、记住选了哪个和用户加的机器（描述性，不自己装配）
+├── menubar.js          # macOS 菜单栏的 Host 半边：写 state.json、读 command.json、找 swiftc 编译并 spawn 助手（见上）
+├── menubar/
+│   └── SessionHubMenuBar.swift  # 原生助手：只会画 JSON 和写一行 JSON，随 DSH 生随 DSH 死
 ├── client.js           # 客户端半边：侧栏入口 / 全屏面板 / 右侧栏 tab（会话·实时）/ 输入框桥 / 删除弹窗 / 环境切换条 / 配置编辑器
 ├── hook.mjs            # hook 汇聚入口：任何 agent 追加一行即可注册
 ├── locale/{en,zh}.json # 插件卡片显示文案
@@ -1117,6 +1182,7 @@ dsh-session-hub/
     ├── pins.mjs        # 置顶状态（备份并还原你真实的置顶文件）
     ├── preview.mjs     # 实时预览、hook 汇聚、进程表发现（备份并还原真实的 spool）
     ├── environments.mjs # 环境切换、配置围栏与「连不上不冒充空」（DSH_HOME 指向临时目录）
+    ├── menubar.mjs     # 菜单栏文件协议（假 dispatcher + 假 spawner 跑完整循环），并真的编译、运行 Swift 助手用 --dump 断言渲染
     └── remote.mjs      # 假 ssh 把「远端」跑在本机：批量读、NUL 分帧、探针哨兵、真·远端清单
 ```
 
@@ -1191,6 +1257,7 @@ ctx.inject(["sidebarRightTabs"], (scoped) => {
 - Claude / Codex / Gemini 的实时状态来自**本机进程表**（`ps` + `lsof`），所以任何终端里跑的都能看见——但也意味着**只能看见本机的**，远程机器上的进程看不见。
 - 唤起走 `cmux new-workspace`，**开发中未实机触发**（那会拉起 cmux 窗口）；CLI 解析、参数拼写与降级链已验证，实际唤起需要你点一次。
 - 无配置文件：四个来源按固定约定自动发现，插件不导出 `Config`。
+- 菜单栏助手是 **macOS 专属**，且需要 Xcode 命令行工具提供 `swiftc`；其余平台或没装工具链时该功能直接跳过（日志里说明），面板不受影响。
 
 ---
 
@@ -1207,9 +1274,10 @@ node test/reload.mjs   # 热重载必须真的换掉宿主实现（两代模块�
 node test/smoke.mjs    # 采集 / 标题 / transcript / 实时状态 / 树的完整性
 node test/delete.mjs   # 删除路径、批量删除与三条护栏
 node test/pins.mjs     # 置顶的读写、两种置顶互不干扰、删除时清理
-node test/preview.mjs  # 实时预览的推导、hook 覆盖、sink 的输入校验，以及「终端里直接起的 agent」能否被进程表发现
+node test/preview.mjs  # 实时预览的推导、hook 覆盖、sink 的输入校验，以及「终端里直接起的 agent」能否被进程表发现（含它那一行的 CPU/内存）
 node test/imports.mjs  # 静态导入检查：用了没导入 / 导入了没用（宿主半边全部模块）
 node test/environments.mjs  # 环境目录、ssh 配置解析、机器管理（加/测/隐藏/忘记）、配置围栏与备份、以及「连不上」绝不冒充「没有会话」
+node test/menubar.mjs  # 菜单栏：配置开关、快照形状、命令协议与去重、dispose 杀助手；并真的 swiftc 编译一次、用 --dump 断言菜单渲染
 node test/remote.mjs   # 假 ssh 把另一台机器搬到本机：远端存储的每个操作、远端进程表与 cwd、探针哨兵、真·远端清单、一键打开的引号、以及「在跑就不许删」
 ```
 

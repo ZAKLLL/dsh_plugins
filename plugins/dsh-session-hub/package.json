@@ -19,6 +19,8 @@
     "host.js",
     "ssh.js",
     "environments.js",
+    "menubar.js",
+    "menubar/",
     "sources/",
     "client.js",
     "hook.mjs",

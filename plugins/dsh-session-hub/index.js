@@ -49,6 +49,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { createRemoteHost, localHost, parseProcesses } from "./host.js";
+import { startMenubar } from "./menubar.js";
 import { localStore } from "./store.js";
 
 import {
@@ -2861,6 +2862,23 @@ export function apply(ctx, config) {
       }
     };
   }, "session-hub: /api route");
+
+  // The menu bar reads the same `preview` op the browser does, so the two can
+  // never disagree about what is running, and a machine chosen from it goes
+  // through the same `environment` op — persisted and probed identically.
+  ctx.effect(
+    () =>
+      startMenubar(ctx, config, {
+        dispatch,
+        environmentInfo: () => ({
+          active: describeEnvironment(),
+          environments: environmentCatalogue(),
+          problems: environmentState.problems,
+        }),
+        onProblem: (reason) => console.warn(`session-hub: menu bar unavailable — ${reason}`),
+      }),
+    "session-hub: macOS menu bar",
+  );
 }
 
 /**
