@@ -15,6 +15,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -137,6 +138,61 @@ equal(failed.runningCount, 0);
 equal(failed.sessions.length, 0);
 equal(failed.active.id, "pro14uu", "but the switcher still knows where the panel is");
 console.log("menubar: snapshot shape, including the unreachable case");
+
+/* ------------------------------------------------------------------ *
+ * 2a. A conversation that is starting, and one that failed to start
+ * ------------------------------------------------------------------ */
+
+// These two are the whole reason the window can be honest. Without them it can
+// only ever say "opening…", which after a minute is not a status but a lie: the
+// first `npx` of an agent's ACP server really can take that long.
+const starting = buildMenubarState({
+  environments: ENVIRONMENTS,
+  preview: PREVIEW,
+  chats: [],
+  opening: { key: "claude:/tmp/a.jsonl", at: 5000 },
+  failures: [],
+  now: 53000,
+});
+equal(starting.opening.key, "claude:/tmp/a.jsonl", "a conversation that is still starting must be reported");
+equal(starting.opening.elapsedMs, 48000, "with how long it has been starting, so the window can say it out loud");
+equal(starting.failures.length, 0, "and it is not a failure");
+equal(starting.chats.length, 0);
+
+const broken = buildMenubarState({
+  environments: ENVIRONMENTS,
+  preview: PREVIEW,
+  chats: [],
+  opening: null,
+  failures: [
+    { key: "claude:/tmp/a.jsonl", message: "npx exited with code 1", at: 60000 },
+    { key: "claude:/gone.jsonl", message: "no ACP server", at: 60000 },
+  ],
+  now: 60000,
+});
+equal(broken.failures.length, 2, "a start that failed must be reported");
+equal(broken.failures[0].message, "npx exited with code 1", "with the reason, not just a flag");
+equal(broken.opening, null, "and the two states are distinct — a failure is not still opening");
+
+// Once a conversation is open, the failure it recovered from must not linger: a
+// stale error next to a working transcript is worse than no error at all.
+const recovered = buildMenubarState({
+  environments: ENVIRONMENTS,
+  preview: PREVIEW,
+  chats: [
+    {
+      key: "claude:/tmp/a.jsonl",
+      title: "a chat",
+      messages: [],
+      pending: [],
+    },
+  ],
+  opening: null,
+  failures: [{ key: "claude:/tmp/a.jsonl", message: "timed out", at: 60000 }],
+  now: 61000,
+});
+equal(recovered.failures.length, 0, "a conversation that came up clears its own failure");
+console.log("menubar: a start that is slow, and one that failed");
 
 /* ------------------------------------------------------------------ *
  * 2b. The conversations in that snapshot
@@ -310,6 +366,15 @@ if (!isDarwin) {
   const killed = [];
   const problems = [];
 
+  // A conversation whose start never answers. This is not a hypothetical: the
+  // first open of an agent's ACP server runs `npx`, which downloads a package
+  // and its whole dependency tree, and it is the case that made the first
+  // version of this bridge stop reading commands forever.
+  let releaseHang = () => {};
+  const hanging = new Promise((resolve) => {
+    releaseHang = resolve;
+  });
+
   const dispose = startMenubar(
     {},
     { menubar: { enabled: true, stateIntervalMs: 20, commandIntervalMs: 10, chatIntervalMs: 10 } },
@@ -318,6 +383,8 @@ if (!isDarwin) {
         seen.push(payload);
         if (payload.op === "preview") return PREVIEW_WITH_CHAT;
         if (payload.op === "chat" && payload.action === "read") return { ok: true, chats: [OPEN_CHAT] };
+        if (payload.op === "chat" && payload.key === "slow:/tmp/slow.jsonl") return hanging;
+        if (payload.op === "chat" && payload.key === "broken:/tmp/b.jsonl") throw new Error("npx exited with code 1");
         if (payload.op === "chat") return { ok: true, sessionId: "sess-1" };
         if (payload.op === "chatPermission") return { ok: true, answered: true };
         if (payload.op === "environment") return { ok: true, active: { id: payload.id }, environments: ENVIRONMENTS.environments };
@@ -419,6 +486,70 @@ if (!isDarwin) {
   equal(applied.id, "pro14uu", "and name the machine that was chosen");
   ok(await waitFor(() => missing(paths.command), "the command file to be consumed"), "the command must be consumed");
 
+  /* ---- the slow open, which is the bug this shape exists to prevent ---- */
+  // One click on an agent whose ACP server has never been fetched starts an
+  // `npx` that downloads a whole dependency tree. It must not be allowed to hold
+  // the command channel: the next click has to be read while it is still going.
+  await writeFile(paths.command, JSON.stringify({ action: "chat-open", key: "slow:/tmp/slow.jsonl", seq: 400 }), "utf8");
+  ok(
+    await waitFor(
+      () => seen.some((payload) => payload.op === "chat" && payload.key === "slow:/tmp/slow.jsonl"),
+      "the slow open to be dispatched",
+    ),
+    "a slow conversation must still be started",
+  );
+  ok(
+    await waitFor(
+      () => JSON.parse(readFileSync(paths.state, "utf8")).opening?.key === "slow:/tmp/slow.jsonl",
+      "the snapshot to say it is still starting",
+    ),
+    "and the window must be told it is still starting, rather than left with a bare 'opening…'",
+  );
+  const envBefore = seen.filter((payload) => payload.op === "environment").length;
+  await writeFile(paths.command, JSON.stringify({ action: "environment", id: "local", seq: 401 }), "utf8");
+  ok(
+    await waitFor(
+      () => seen.filter((payload) => payload.op === "environment").length > envBefore,
+      "the next command to be read while the open is still hanging",
+    ),
+    "a slow open must not wedge the command channel — this is the exact regression that shipped once",
+  );
+  // A second click on the same row while it is coming up must not start a second
+  // agent for one conversation.
+  await writeFile(paths.command, JSON.stringify({ action: "chat-open", key: "slow:/tmp/slow.jsonl", seq: 402 }), "utf8");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  equal(
+    seen.filter((payload) => payload.op === "chat" && payload.key === "slow:/tmp/slow.jsonl").length,
+    1,
+    "a duplicate open while one is in flight must be dropped, not started twice",
+  );
+
+  // A start that fails outright is published with its reason, so the window can
+  // say what went wrong and offer to try again instead of spinning forever.
+  await writeFile(paths.command, JSON.stringify({ action: "chat-open", key: "broken:/tmp/b.jsonl", seq: 403 }), "utf8");
+  ok(
+    await waitFor(
+      () => (JSON.parse(readFileSync(paths.state, "utf8")).failures ?? []).some((f) => f.key === "broken:/tmp/b.jsonl"),
+      "the failure to reach the snapshot",
+    ),
+    "a failed start must be published, not swallowed",
+  );
+  equal(
+    JSON.parse(readFileSync(paths.state, "utf8")).failures.find((f) => f.key === "broken:/tmp/b.jsonl").message,
+    "npx exited with code 1",
+    "with the agent server's own reason",
+  );
+  ok(problems.some((reason) => /could not open a conversation/.test(reason)), "and reported to the host log too");
+
+  // Releasing the hang is what a slow `npx` finally finishing looks like: the
+  // window must stop saying "still starting".
+  releaseHang();
+  ok(
+    await waitFor(() => JSON.parse(readFileSync(paths.state, "utf8")).opening === null, "the opening flag to clear"),
+    "once the open settles, the window stops being told it is still starting",
+  );
+  console.log("menubar: a slow open, a duplicate click, a failed start, and the channel staying open");
+
   // A refresh asks for nothing but a fresh snapshot.
   const beforeRefresh = seen.filter((payload) => payload.op === "environment").length;
   await writeFile(paths.command, JSON.stringify({ action: "refresh", seq: 300 }), "utf8");
@@ -517,6 +648,47 @@ if (!isDarwin) {
       `so a click cannot answer the wrong question:\n${window_}`,
     );
     console.log("menubar: the quick reply window builds and carries its decision payloads");
+
+    // The two empty states, which are the ones a person actually saw go wrong:
+    // a slow first start has to look slow, and a failure has to look failed.
+    await writeFile(
+      paths.state,
+      JSON.stringify({
+        ...swiftState,
+        chats: [],
+        opening: { key: "claude:/tmp/a.jsonl", elapsedMs: 48000 },
+        failures: [],
+      }),
+      "utf8",
+    );
+    const slow = (await execFileAsync(paths.binary, ["--dir", dir, "--dump-window"])).stdout;
+    ok(
+      slow.includes("STATUS 正在打开对话… 已 48s"),
+      `a slow start must say how slow, not "a few seconds":\n${slow}`,
+    );
+    ok(slow.includes("SENDENABLED 0"), `and the reply field must be unusable until there is a conversation:\n${slow}`);
+    ok(slow.includes("RETRYENABLED 0"), `with retry held back while it is genuinely still going:\n${slow}`);
+    ok(slow.includes("PERMVISIBLE 0"), `and no decision row to answer yet:\n${slow}`);
+
+    await writeFile(
+      paths.state,
+      JSON.stringify({
+        ...swiftState,
+        chats: [],
+        opening: null,
+        failures: [{ key: "claude:/tmp/a.jsonl", message: "npx exited with code 1", at: Date.now() }],
+      }),
+      "utf8",
+    );
+    const broken = (await execFileAsync(paths.binary, ["--dir", dir, "--dump-window"])).stdout;
+    ok(
+      broken.includes("STATUS 打开失败：npx exited with code 1"),
+      `a failed start must say why, not keep spinning:\n${broken}`,
+    );
+    ok(broken.includes("RETRYENABLED 1"), `and offer to try again:\n${broken}`);
+    const brokenMenu = (await execFileAsync(paths.binary, ["--dir", dir, "--dump"])).stdout;
+    ok(brokenMenu.includes("打开失败"), `the menu row must say it too:\n${brokenMenu}`);
+    console.log("menubar: the window says how slow a start is, and says when it failed");
   }
 }
 

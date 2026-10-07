@@ -98,6 +98,19 @@ struct Chat: Decodable {
     let pending: [ChatPending]?
 }
 
+/// A conversation still coming up, and how long it has been coming up for.
+struct ChatOpening: Decodable {
+    let key: String?
+    let elapsedMs: Double?
+}
+
+/// A conversation that failed to start, and why.
+struct ChatFailure: Decodable {
+    let key: String?
+    let message: String?
+    let at: Double?
+}
+
 struct HubState: Decodable {
     let version: Int?
     let generatedAt: Double?
@@ -107,6 +120,8 @@ struct HubState: Decodable {
     let sessions: [SessionRow]?
     let error: String?
     let chats: [Chat]?
+    let opening: ChatOpening?
+    let failures: [ChatFailure]?
 }
 
 // MARK: - Formatting
@@ -144,7 +159,7 @@ func formatCPU(_ percent: Double?) -> String? {
 ///
 /// Split out from AppKit on purpose — this is the part worth asserting, and it
 /// can be asserted without a display.
-func sessionLines(_ session: SessionRow, chat: Chat? = nil) -> (first: String, second: String) {
+func sessionLines(_ session: SessionRow, chat: Chat? = nil, failure: ChatFailure? = nil) -> (first: String, second: String) {
     let raw = session.title ?? ""
     let title = raw.isEmpty ? "(untitled)" : raw
     let first = session.pending == nil ? title : "⚠ \(title)"
@@ -159,6 +174,10 @@ func sessionLines(_ session: SessionRow, chat: Chat? = nil) -> (first: String, s
         if chatWaitCount(chat) > 0 { facts.append("等你决定") }
         else if chat.busy == true { facts.append("回答中…") }
         else { facts.append("对话中") }
+    } else if failure != nil {
+        // The row says so too, not just the window: a click that silently did
+        // nothing is the failure mode this whole change is about.
+        facts.append("打开失败")
     }
     if let pending = session.pending {
         let label = pending.label ?? ""
@@ -213,6 +232,18 @@ func statusTitle(_ state: HubState?) -> String {
 func chatFor(_ state: HubState?, key: String?) -> Chat? {
     guard let key = key else { return nil }
     return (state?.chats ?? []).first { $0.key == key }
+}
+
+/// The start that is in flight for this key, if it is this one.
+func openingFor(_ state: HubState?, key: String?) -> ChatOpening? {
+    guard let key = key, state?.opening?.key == key else { return nil }
+    return state?.opening
+}
+
+/// The last failure for this key, if starting it failed.
+func failureFor(_ state: HubState?, key: String?) -> ChatFailure? {
+    guard let key = key else { return nil }
+    return (state?.failures ?? []).first { $0.key == key }
 }
 
 /// Is this conversation waiting on a person, and on what?
@@ -544,8 +575,8 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
     }
 
     /// `--dump-window` opens this class's window in memory only.
-    func conversationSnapshot(_ chat: Chat?) -> [String] {
-        conversation.testingSnapshot(chat: chat)
+    func conversationSnapshot(_ state: HubState?) -> [String] {
+        conversation.testingSnapshot(state: state)
     }
 
     @objc private func switchEnvironment(_ sender: NSMenuItem) {
@@ -631,12 +662,26 @@ func transcriptText(_ chat: Chat?) -> NSAttributedString {
 }
 
 /// One line saying what this conversation is doing right now.
-func conversationStatus(_ chat: Chat?) -> String {
-    guard let chat = chat else { return "正在打开对话…（agent 起来要几秒）" }
-    let where_ = chat.environment ?? "本机"
-    if chatWaitCount(chat) > 0 { return "等你决定 · \(where_)" }
-    if chat.busy == true { return "正在回答… · \(where_)" }
-    return "对话中 · \(chat.agentLabel ?? chat.agent ?? "agent") · \(where_)"
+///
+/// The "still opening" case is spelled out with its elapsed time on purpose. The
+/// first `npx` of an agent's ACP server downloads a package and its whole tree,
+/// which can honestly take minutes — and a window that says "a few seconds" for
+/// three minutes is worse than one that says nothing, because it reads as broken.
+func conversationStatus(_ chat: Chat?, opening: ChatOpening? = nil, failure: ChatFailure? = nil) -> String {
+    if let chat = chat {
+        let where_ = chat.environment ?? "本机"
+        if chatWaitCount(chat) > 0 { return "等你决定 · \(where_)" }
+        if chat.busy == true { return "正在回答… · \(where_)" }
+        return "对话中 · \(chat.agentLabel ?? chat.agent ?? "agent") · \(where_)"
+    }
+    if let failure = failure {
+        return "打开失败：\(failure.message ?? "原因未知")"
+    }
+    if let opening = opening {
+        let elapsed = formatDuration(opening.elapsedMs) ?? "0s"
+        return "正在打开对话… 已 \(elapsed)（首次要下载 agent 服务器，可能几分钟）"
+    }
+    return "正在打开对话…"
 }
 
 /// A button that remembers which decision it answers.
@@ -658,11 +703,14 @@ final class ConversationWindow: NSObject {
     private var input: NSTextField?
     private var send: NSButton?
     private var stop: NSButton?
+    private var retry: NSButton?
     private var copyResumeButton: NSButton?
     private var copyCwdButton: NSButton?
 
     private var key: String?
     private var chat: Chat?
+    private var opening: ChatOpening?
+    private var failure: ChatFailure?
 
     private let onSend: (String, [String: String]) -> Void
     private let onCopy: (String) -> Void
@@ -695,25 +743,34 @@ final class ConversationWindow: NSObject {
     func render(_ state: HubState?) {
         guard panel != nil, let key = key else { return }
         chat = chatFor(state, key: key)
+        opening = openingFor(state, key: key)
+        failure = failureFor(state, key: key)
         renderContent()
     }
 
     private func renderContent() {
+        // The status is the whole point of this window's empty state: it is the
+        // only place that can tell a slow first start from a broken one.
+        status?.stringValue = conversationStatus(chat, opening: opening, failure: failure)
+        status?.textColor = failure == nil ? NSColor.secondaryLabelColor : NSColor.systemRed
+
         guard let chat = chat else {
             header?.stringValue = "会话"
-            status?.stringValue = conversationStatus(nil)
             transcript?.textStorage?.setAttributedString(NSAttributedString(string: ""))
             rebuildPermissions(nil)
             setActionsEnabled(false)
+            // Nothing to stop or copy yet, but "try again" is exactly what this
+            // state calls for — the open may have failed, or been dropped.
+            retry?.isEnabled = opening == nil
             return
         }
         header?.stringValue = chat.title ?? chat.agentLabel ?? "对话"
-        status?.stringValue = conversationStatus(chat)
         transcript?.textStorage?.setAttributedString(transcriptText(chat))
         transcript?.scrollToEndOfDocument(nil)
         rebuildPermissions(chat)
         setActionsEnabled(true)
         stop?.isEnabled = true
+        retry?.isEnabled = false
         copyResumeButton?.isEnabled = !(chat.resumeCommand ?? "").isEmpty
         copyCwdButton?.isEnabled = !(chat.cwd ?? "").isEmpty
         input?.isEnabled = chat.busy != true
@@ -777,6 +834,16 @@ final class ConversationWindow: NSObject {
         status?.stringValue = "正在停止…"
     }
 
+    /// Ask for this conversation again, after a failure or a dropped command.
+    /// The bridge drops a duplicate while one is already coming up, so clicking
+    /// this twice cannot start two agents for one conversation.
+    @objc private func retryConversation() {
+        guard let key = key else { return }
+        onSend("chat-open", ["key": key])
+        status?.stringValue = "正在打开对话…"
+        retry?.isEnabled = false
+    }
+
     @objc private func copyResume() {
         if let command = chat?.resumeCommand, !command.isEmpty { onCopy(command) }
     }
@@ -795,9 +862,15 @@ final class ConversationWindow: NSObject {
     /// reading a JSON dump, and it is also the part most likely to break
     /// silently (a missing button is not a crash). So building it is itself a
     /// check: `--dump-window` runs this and asserts on the lines.
-    func testingSnapshot(chat: Chat?) -> [String] {
+    func testingSnapshot(state: HubState?) -> [String] {
         _ = build()
-        self.chat = chat
+        // The same lookup the live window uses, keyed off whatever the snapshot
+        // has: an open conversation, one coming up, or one that failed.
+        let key = (state?.chats ?? []).first?.key ?? state?.opening?.key ?? (state?.failures ?? []).first?.key
+        self.key = key
+        self.chat = chatFor(state, key: key)
+        self.opening = openingFor(state, key: key)
+        self.failure = failureFor(state, key: key)
         renderContent()
         var out: [String] = []
         out.append("TITLE \(header?.stringValue ?? "")")
@@ -805,6 +878,7 @@ final class ConversationWindow: NSObject {
         out.append("PLACEHOLDER \(input?.placeholderString ?? "")")
         out.append("SENDENABLED \(send?.isEnabled == true ? 1 : 0)")
         out.append("STOPENABLED \(stop?.isEnabled == true ? 1 : 0)")
+        out.append("RETRYENABLED \(retry?.isEnabled == true ? 1 : 0)")
         out.append("PERMVISIBLE \(permissions?.isHidden == true ? 0 : 1)")
         for row in permissions?.arrangedSubviews ?? [] {
             for view in (row as? NSStackView)?.arrangedSubviews ?? [] {
@@ -903,6 +977,10 @@ final class ConversationWindow: NSObject {
         let stop = NSButton(title: "停止", target: self, action: #selector(stopConversation))
         stop.bezelStyle = .rounded
         self.stop = stop
+        let retry = NSButton(title: "重试", target: self, action: #selector(retryConversation))
+        retry.bezelStyle = .rounded
+        retry.isEnabled = false
+        self.retry = retry
         let copyResume = NSButton(title: "复制续接命令", target: self, action: #selector(copyResume))
         copyResume.bezelStyle = .rounded
         self.copyResumeButton = copyResume
@@ -912,7 +990,7 @@ final class ConversationWindow: NSObject {
         let dsh = NSButton(title: "打开 DSH", target: self, action: #selector(focusDsh))
         dsh.bezelStyle = .rounded
 
-        let actions = NSStackView(views: [stop, copyResume, copyCwd, dsh])
+        let actions = NSStackView(views: [stop, retry, copyResume, copyCwd, dsh])
         actions.orientation = .horizontal
         actions.spacing = 6
         actions.alignment = .centerY
@@ -982,9 +1060,8 @@ if arguments.contains("--dump-window") {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
         let state = (try? Data(contentsOf: statePath)).flatMap { try? JSONDecoder().decode(HubState.self, from: $0) }
-        let chat = (state?.chats ?? []).first
         let app = MenubarApp(directory: directory, hostPid: nil)
-        for line in app.conversationSnapshot(chat) {
+        for line in app.conversationSnapshot(state) {
             print(line)
         }
     }
@@ -998,7 +1075,11 @@ if arguments.contains("--dump") {
     print("HEADER \(header.first)")
     print("HEADER2 \(header.second)")
     for session in state?.sessions ?? [] {
-        let lines = sessionLines(session, chat: chatFor(state, key: session.key))
+        let lines = sessionLines(
+            session,
+            chat: chatFor(state, key: session.key),
+            failure: failureFor(state, key: session.key)
+        )
         print("SESSION \(lines.first)")
         print("SESSION2 \(lines.second)")
         if session.canChat == true { print("CANCHAT \(session.key ?? "")") }
@@ -1010,7 +1091,14 @@ if arguments.contains("--dump") {
         }
     }
     for chat in state?.chats ?? [] {
-        print("CHAT \(chat.key ?? "") | \(conversationStatus(chat))")
+        print(
+            "CHAT \(chat.key ?? "") | "
+                + conversationStatus(
+                    chat,
+                    opening: openingFor(state, key: chat.key),
+                    failure: failureFor(state, key: chat.key)
+                )
+        )
         for line in transcriptText(chat).string.split(separator: "\n", omittingEmptySubsequences: false) {
             print("T|\(line)")
         }

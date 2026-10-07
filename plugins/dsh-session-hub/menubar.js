@@ -61,6 +61,17 @@ const CHAT_TEXT_LIMIT = 2000;
 /** How many trailing lines of a conversation the window renders. */
 const CHAT_LINE_LIMIT = 10;
 
+/**
+ * How long a fast command may take before the bridge gives up on it.
+ *
+ * Everything except `chat-open` answers in well under a second (a switch probes
+ * a machine; a turn is already running by the time it is sent). The deadline is
+ * not there to be hit — it is there so that a wedged op cannot silently stop the
+ * menu bar from reading any further command, which is a failure that looks
+ * exactly like a broken menu.
+ */
+const COMMAND_DEADLINE_MS = 30000;
+
 const STATE_FILE = "state.json";
 const COMMAND_FILE = "command.json";
 
@@ -107,7 +118,7 @@ export function menubarPaths(dir) {
  * Conversations are copied the same way and capped: a window needs the tail of
  * an answer, not every byte of it, and this document is rewritten on a timer.
  */
-export function buildMenubarState({ environments, preview, chats, now = Date.now() }) {
+export function buildMenubarState({ environments, preview, chats, opening, failures, now = Date.now() }) {
   const failed = preview?.ok === false;
   const sessions = (failed ? [] : (preview?.sessions ?? [])).map((session) => ({
     key: session.key ?? null,
@@ -124,6 +135,8 @@ export function buildMenubarState({ environments, preview, chats, now = Date.now
     canChat: session.canChat === true,
     pending: session.pending ?? null,
   }));
+  const open = openChats(chats);
+  const openKeys = new Set(open.map((chat) => chat.key));
   return {
     version: 1,
     generatedAt: now,
@@ -133,7 +146,18 @@ export function buildMenubarState({ environments, preview, chats, now = Date.now
     sessions,
     // An unreachable machine is stated, never drawn as an empty one.
     error: failed ? (preview.error ?? "the preview failed") : null,
-    chats: openChats(chats),
+    chats: open,
+    // A conversation still coming up, and one that failed to. Without these the
+    // window can only ever say "opening…", which after a minute is not a status
+    // but a lie: the first `npx` of an agent's ACP server really can take that
+    // long, and a failure has to be sayable.
+    opening:
+      opening === null || opening === undefined
+        ? null
+        : { key: opening.key, elapsedMs: Math.max(0, now - opening.at) },
+    failures: (failures ?? [])
+      .filter((entry) => entry !== null && entry !== undefined && !openKeys.has(entry.key))
+      .map((entry) => ({ key: entry.key, message: entry.message, at: entry.at })),
   };
 }
 
@@ -393,6 +417,18 @@ export function startMenubar(ctx, config, deps = {}) {
   let lastSeq = 0;
   /** How many conversations are open, which is what sets the publish cadence. */
   let openCount = 0;
+  /**
+   * A conversation that is being started right now.
+   *
+   * Tracked separately from `switching` on purpose. Starting an ACP server can
+   * take minutes the first time (`npx` fetching a package and its whole tree),
+   * and holding the command channel for that long wedges everything behind it —
+   * which is exactly what happened the first time this shipped: one slow open
+   * and no click afterwards was ever read again.
+   */
+  let openInFlight = null;
+  /** Conversations that failed to start, by key, until one succeeds. */
+  const failures = new Map();
 
   const report = (reason) => {
     if (typeof onProblem === "function") onProblem(reason);
@@ -409,7 +445,17 @@ export function startMenubar(ctx, config, deps = {}) {
       const live = typeof dispatch === "function" ? await dispatch({ op: "chat", action: "read" }, ctx) : null;
       const chats = live?.ok === true ? live.chats : [];
       openCount = Array.isArray(chats) ? chats.length : 0;
-      await writeMenubarState(paths, buildMenubarState({ environments, preview, chats, now: Date.now() }));
+      await writeMenubarState(
+        paths,
+        buildMenubarState({
+          environments,
+          preview,
+          chats,
+          opening: openInFlight,
+          failures: [...failures.values()],
+          now: Date.now(),
+        }),
+      );
     } catch (error) {
       // Writing the failure keeps the menu honest: it says the environment is
       // unusable instead of freezing on the last good numbers.
@@ -443,6 +489,53 @@ export function startMenubar(ctx, config, deps = {}) {
     }, delay);
   };
 
+  /**
+   * Start a conversation without blocking the command channel.
+   *
+   * The window learns the outcome from the snapshot, not from this promise, so
+   * there is nothing to wait for here. A second click on the same row while it
+   * is coming up is dropped rather than starting a second agent for one
+   * conversation.
+   */
+  const startConversation = (command) => {
+    if (openInFlight !== null && openInFlight.key === command.key) return;
+    const entry = { key: command.key, at: Date.now() };
+    openInFlight = entry;
+    failures.delete(command.key);
+    const payload = payloadFor(command);
+    const started = payload === null || typeof dispatch !== "function" ? Promise.resolve(null) : dispatch(payload, ctx);
+    Promise.resolve(started)
+      .then(() => {
+        failures.delete(command.key);
+      })
+      .catch((error) => {
+        failures.set(command.key, { key: command.key, at: Date.now(), message: String(error?.message ?? error) });
+        report(`menu bar could not open a conversation: ${String(error?.message ?? error)}`);
+      })
+      .finally(() => {
+        if (openInFlight === entry) openInFlight = null;
+        void publish();
+      });
+    void publish();
+  };
+
+  /** Await something, but never longer than this. A wedged command is not an answer. */
+  const withDeadline = (promise, ms, label) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${label} did not answer within ${Math.round(ms / 1000)}s`)), ms);
+      timer.unref?.();
+      Promise.resolve(promise).then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+
   const pollCommand = async () => {
     if (stopped || switching) return;
     const command = await readMenubarCommand(paths);
@@ -458,10 +551,20 @@ export function startMenubar(ctx, config, deps = {}) {
     }
     if (command.seq <= lastSeq) return;
     lastSeq = command.seq;
+
+    // Opening a conversation is the one slow command, and it is fire-and-forget:
+    // see `startConversation`.
+    if (command.action === "chat-open") {
+      startConversation(command);
+      return;
+    }
+
     switching = true;
     try {
       const payload = payloadFor(command);
-      if (payload !== null && typeof dispatch === "function") await dispatch(payload, ctx);
+      if (payload !== null && typeof dispatch === "function") {
+        await withDeadline(dispatch(payload, ctx), COMMAND_DEADLINE_MS, command.action);
+      }
     } catch (error) {
       report(`menu bar command failed: ${String(error?.message ?? error)}`);
     } finally {
