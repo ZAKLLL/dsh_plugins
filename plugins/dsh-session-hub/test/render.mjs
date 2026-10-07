@@ -967,7 +967,11 @@ assert.equal(typeof readerModel[0].props.title, "string", "with a tooltip");
     );
     if (openButton === undefined || typeof openButton.props.onClick !== "function") continue;
     asked += 1;
-    openButton.props.onClick();
+    // With the event, because that is what a click is: the picker anchors itself
+    // to the button that was pressed instead of dimming the window.
+    openButton.props.onClick({
+      currentTarget: { getBoundingClientRect: () => ({ left: 240, bottom: 320, width: 22 }) },
+    });
     const view = render(WayDialog, {});
     for (const effect of view.effects) {
       const cleanup = effect();
@@ -987,7 +991,20 @@ assert.equal(typeof readerModel[0].props.title, "string", "with a tooltip");
     assert.ok(textOf(button).length > 0, "and a label a person can read");
   }
   assert.equal(hostElements(picker.tree, "sh-backdrop").length, 1, "it must be a dismissible dialog");
-  // The note is the honest part: the record is not ours.
+  // Floating, not modal: the backdrop must not dim anything, and the panel must
+  // be placed at the click rather than centred.
+  const backdrop = hostElements(picker.tree, "sh-backdrop")[0];
+  assert.ok(
+    String(backdrop.props.className).includes("sh-backdrop-clear"),
+    "the ways picker must not dim the window it floats over",
+  );
+  const pop = hostElements(picker.tree, "sh-pop")[0];
+  assert.ok(pop !== undefined, "the picker must be a floating panel");
+  assert.equal(pop.props["aria-modal"], "false", "and must not claim to be modal");
+  assert.ok(/min\(240px/.test(String(pop.props.style?.left)), `it must land under the clicked button, got ${pop.props.style?.left}`);
+  assert.ok(/min\(326px/.test(String(pop.props.style?.top)), `just below it, got ${pop.props.style?.top}`);
+  // The note is the honest part: the record is not ours — and neither is the
+  // conversation that is already on screen.
   assert.ok(
     hostElements(picker.tree, "sh-ways-note").length > 0,
     "the picker must say that the conversation stays with the agent",

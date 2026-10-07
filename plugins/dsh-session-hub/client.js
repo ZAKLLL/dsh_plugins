@@ -125,10 +125,10 @@ window.__ModuleLoader__.load({
       acpSend: "Send",
       acpStop: "End",
       openWaysTitle: "Open this session",
-      wayChat: "Chat in this window",
+      wayChat: "Chat with the agent (opens a new view)",
       wayApp: "Open in {label}",
       wayTerminal: "Resume in a terminal",
-      waysChatNote: "The conversation is recorded by the agent itself — what you see here is its view.",
+      waysChatNote: "Opens a second conversation: the one on screen is left alone, and the record still belongs to the agent itself — this is only its view.",
       chatOpened: "Chatting with {label} — the record stays with it",
       modeListHint: "Every session found on this machine, grouped",
       modeLiveHint: "What the agents are doing right now",
@@ -324,10 +324,10 @@ window.__ModuleLoader__.load({
       acpSend: "发送",
       acpStop: "结束",
       openWaysTitle: "打开方式",
-      wayChat: "在这个窗口里对话",
+      wayChat: "跟它对话（新开一条视图）",
       wayApp: "用 {label} 打开",
       wayTerminal: "在终端里继续",
-      waysChatNote: "对话由原 agent 自己记录——这里只是它的视图。",
+      waysChatNote: "会新开一条会话，你现在看的这条不动；记录仍由原 agent 自己保存——这里只是它的视图。",
       chatOpened: "已与 {label} 开始对话——记录仍在它那边",
       modeListHint: "这台机器上找到的全部会话，按组列出",
       modeLiveHint: "各个 agent 此刻在做什么",
@@ -583,6 +583,13 @@ window.__ModuleLoader__.load({
 .sh-turn-compacted .sh-turn-body{border-left:0;padding-left:0}
 .sh-turn-compacted .sh-turn-text{color:var(--dsw-alias-label-tertiary)}
 .sh-card-ways{width:min(420px,100vw - 32px)}
+/* A floating picker: no dimming, no full-height card, just a panel near the
+   control that was clicked. Fixed positioning because it lives in the overlay. */
+.sh-backdrop-clear{background:0 0}
+.sh-pop{position:fixed;width:min(364px,100vw - 24px);height:auto;max-height:calc(100vh - 24px);overflow:auto;padding:12px 13px 11px;gap:0}
+.sh-pop-title{font-size:13.5px}
+.sh-pop .sh-head{gap:8px;margin-bottom:9px;flex-wrap:nowrap}
+.sh-pop .sh-way{padding:8px 10px;font-size:12.5px}
 .sh-ways{flex-direction:column;gap:6px;display:flex}
 .sh-way{font:inherit;color:var(--dsw-alias-label-primary);background:0 0;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;cursor:pointer;align-items:center;gap:8px;padding:9px 11px;font-size:12.5px;display:flex;text-align:left}
 .sh-way:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}
@@ -1411,10 +1418,10 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false);
       const { prefetch, onDragStart, onDragEnd } = useSessionDrag({ card, transcriptCache, onDragState });
 
-      const run = (operation) => async () => {
+      const run = (operation) => async (event) => {
         setBusy(true);
         try {
-          await operation();
+          await operation(event);
         } finally {
           setBusy(false);
         }
@@ -1542,7 +1549,7 @@ window.__ModuleLoader__.load({
           ),
           h(
             "button",
-            { type: "button", className: "sh-icon-btn", disabled: busy, title: openTitle, "aria-label": openTitle, onClick: run(() => onOpen(card)) },
+            { type: "button", className: "sh-icon-btn", disabled: busy, title: openTitle, "aria-label": openTitle, onClick: run((event) => onOpen(card, event)) },
             h(OpenIcon),
           ),
           h(
@@ -1795,12 +1802,31 @@ window.__ModuleLoader__.load({
         return (environment.get()?.active?.kind ?? "local") === "remote";
       }
 
-      async function openSession(card, close, via = null) {
+      /**
+       * Where the ways picker should appear, from the click that asked for it.
+       *
+       * Measured off the button rather than the pointer so the list lands under
+       * the control that opened it — the pointer may have travelled, and a menu
+       * that lands in the middle of the window is the modal this replaced. Null
+       * when there is no event at all (a keyboard path, or a test): the picker
+       * then centres itself, which is still a floating panel, not a dimmed one.
+       */
+      function anchorOf(event) {
+        const rect = event?.currentTarget?.getBoundingClientRect?.();
+        if (rect !== undefined && rect !== null && Number.isFinite(rect.left) && Number.isFinite(rect.bottom)) {
+          return { x: rect.left, y: rect.bottom + 6 };
+        }
+        const x = event?.clientX;
+        const y = event?.clientY;
+        return Number.isFinite(x) && Number.isFinite(y) ? { x: x + 2, y: y + 2 } : null;
+      }
+
+      async function openSession(card, close, via = null, at = null) {
         // More than one way to open it means the person should pick, and the ways
         // come from the adapter's declarations — this is not a hardcoded menu.
         // One way needs no question; asking would just be a click in the way.
         if (via === null && Array.isArray(card.ways) && card.ways.length > 1) {
-          ways.set({ card });
+          ways.set({ card, at });
           close?.();
           return;
         }
@@ -2657,7 +2683,9 @@ window.__ModuleLoader__.load({
           [composerFace, close],
         );
 
-        const onOpen = React.useCallback((card) => openSession(card, close), [close]);
+        // The event travels with the row so the ways picker can float under the
+        // button that was clicked, instead of dimming the whole window.
+        const onOpen = React.useCallback((card, event) => openSession(card, close, null, anchorOf(event)), [close]);
         const onReference = React.useCallback((card) => referenceSession(card, composerFace, close), [composerFace, close]);
 
         const counts = React.useMemo(() => {
@@ -3218,7 +3246,7 @@ window.__ModuleLoader__.load({
         // The live view writes into the same composer the list does, so both
         // modes offer identical verbs.
         const liveContinue = React.useCallback((card) => continueSession(card, face, noop), [face]);
-        const liveOpen = React.useCallback((card) => openSession(card, noop), []);
+        const liveOpen = React.useCallback((card, event) => openSession(card, noop, null, anchorOf(event)), []);
         return h(
           "div",
           { className: "sh-sidebar" },
@@ -3642,10 +3670,16 @@ window.__ModuleLoader__.load({
       /**
        * Which way to open this session.
        *
+       * A small floating panel, not a modal: how to open a row is a detail of
+       * that row, and dimming the whole window for a two-item list made it look
+       * like a decision about everything. It lands under the control that was
+       * clicked, and closes on a click anywhere else.
+       *
        * The list is the adapter's declarations — nothing here decides what an
        * agent can do, it only asks. `chat` is offered only where an ACP server is
-       * declared, and it is the one way whose conversation renders in this
-       * window.
+       * declared, and it is the one way that opens a *second* conversation in
+       * this window — a DSH view of the agent's own session, leaving whatever is
+       * on screen alone.
        */
       function WayDialog() {
         const state = React.useSyncExternalStore(ways.subscribe, ways.get, ways.get);
@@ -3677,23 +3711,36 @@ window.__ModuleLoader__.load({
           }
         };
 
+        // Clamped in CSS rather than measured: `max`/`min` against the viewport
+        // hold it on screen at every edge without a layout pass, so it is never
+        // painted in one place and then moved to another.
+        const at = state.at ?? null;
+        const place =
+          at === null
+            ? { left: "50%", top: "50%", transform: "translate(-50%, -50%)" }
+            : {
+                left: `max(8px, min(${Math.round(at.x)}px, calc(100vw - 372px)))`,
+                top: `max(8px, min(${Math.round(at.y)}px, calc(100vh - 264px)))`,
+              };
+
         return h(
           "div",
-          { className: "sh-backdrop", onClick: close },
+          { className: "sh-backdrop sh-backdrop-clear", onClick: close },
           h(
             "div",
             {
-              className: "sh-card sh-card-ways",
+              className: "sh-card sh-card-ways sh-pop",
+              style: place,
               role: "dialog",
-              "aria-modal": "true",
+              "aria-modal": "false",
               "aria-label": t("openWaysTitle"),
               onClick: (event) => event.stopPropagation(),
             },
             h(
               "div",
               { className: "sh-head" },
-              h(HubIcon, { size: 18 }),
-              h("span", { className: "sh-title" }, t("openWaysTitle")),
+              h(HubIcon, { size: 16 }),
+              h("span", { className: "sh-title sh-pop-title" }, t("openWaysTitle")),
               h("span", { className: "sh-sub" }, `${card.agentLabel} · ${card.title}`),
               h("button", { type: "button", className: "sh-btn sh-close", onClick: close, title: t("close"), "aria-label": t("close") }, "✕"),
             ),
@@ -4118,7 +4165,7 @@ window.__ModuleLoader__.load({
                 "aria-label": sessionOpenTitle(t, session),
                 onClick: (event) => {
                   event.stopPropagation();
-                  onOpen(session);
+                  onOpen(session, event);
                 },
               },
               h(OpenIcon),
