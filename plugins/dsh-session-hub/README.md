@@ -378,7 +378,7 @@ environments.js   # 有哪些环境、探活、记住选了哪个、以及用户
 for (const row of await host().processes()) { … }   // 本机 ps / 远端 ssh ps
 ```
 
-`ps -eo pid=,etime=,args=` 在 macOS 和 Linux 上输出**同样的三个字段**（`etime` 也都是 `MM:SS` / `HH:MM:SS` / `DD-HH:MM:SS`），所以这里没有平台分支。cwd 也一样：Linux 先读 `/proc/<pid>/cwd`，其他回落到 `lsof`——**用 `[ -d /proc/self ]` 判断有没有 `/proc`，而不是 `[ -e /proc/<pid>/cwd ]`**，后者对普通用户永远是 false，会把每次请求都推去走 `lsof`。
+`ps -eo pid=,etime=,pcpu=,rss=,args=` 在 macOS 和 Linux 上输出**同样的五个字段**（`etime` 也都是 `MM:SS` / `HH:MM:SS` / `DD-HH:MM:SS`；`pcpu` 是 CPU 百分比，`rss` 是常驻内存的 KB），所以这里没有平台分支。cwd 也一样：Linux 先读 `/proc/<pid>/cwd`，其他回落到 `lsof`——**用 `[ -d /proc/self ]` 判断有没有 `/proc`，而不是 `[ -e /proc/<pid>/cwd ]`**，后者对普通用户永远是 false，会把每次请求都推去走 `lsof`。
 
 进程缓存按主机 id 记：两张进程表，缓存不说清是哪一张，就会把上一台机器的 agent 显示成这一台的「正在运行」。
 
@@ -734,6 +734,7 @@ Codex 的索引是**先写临时文件再 rename** 重写的，写到一半被�
 │ ● Claude Code  2m │ │ ● Codex   刚刚 ⚠  │
 │ 我想做一个插件，在 │ │ 编写 SkillStudio  │
 │ 你这里一次性管理… │ │ 使用说明           │
+│ 3.2% · 812 MB     │ │ 12.5% · 1.1 GB    │
 │ work_tree_dev     │ │ gagent             │
 └───────────────────┘ └───────────────────┘
 
@@ -742,6 +743,8 @@ Codex 的索引是**先写临时文件再 rename** 重写的，写到一半被�
 │ 编写 SkillStudio 使用说明                                │
 │ 目录       /Users/zakl/projects/gagent                  │
 │ 运行时长   2m · 3:39:35 PM                              │
+│ CPU        12.5%                                       │
+│ 内存       1.1 GB                                      │
 │ Token 用量 输入 18.0k · 输出 1.2k · 缓存 26.7k · 合计 45.9k │
 │ 等待中     等确认 · bash                                 │
 │ IN        设计 Hook 主动事件 API                         │
@@ -757,9 +760,15 @@ Codex 的索引是**先写临时文件再 rename** 重写的，写到一半被�
 | 字段 | 来源 | 精确度 |
 | --- | --- | --- |
 | **目录** | 会话记录里的 `cwd` | 事实 |
-| **运行时长** | 进程表的 `etime` 列（`ps -axo pid=,etime=,command=`） | 事实 |
+| **运行时长** | 进程表的 `etime` 列（`ps -eo pid=,etime=,pcpu=,rss=,args=`） | 事实 |
+| **CPU** | 同一行的 `pcpu` 列（百分比） | 事实 |
+| **内存** | 同一行的 `rss` 列（常驻 KB，客户端折成 MB / GB） | 事实 |
 | **Token 用量** | 见下表 | 事实（累加） |
 | **等待中** | 见下下表 | DSH 是事实，其余是推断 |
+
+**CPU 与内存只在有独立进程时才有值**：它们和运行时长来自同一行 `ps`。DSH 会话跑在 DSH 自己的进程里（`dsh` adapter 的 `executables` 是空的），没有可单独计量的进程，所以这两格显示「—」而不是编一个数；cmux 挂上的会话若那一行已经消失，同理。CPU 百分比的口径两端也不同——Linux 的 `ps` 给的是**生命周期平均**，macOS 给的是**近期**占用。
+
+> **IO 这一项暂时没有做。** macOS 非 root 拿不到每进程磁盘 IO：`ps` 的 `inblk` / `oublk` 对**活进程**恒为 `-`（那是 rusage，只在进程退出后才有值），`iotop` / `fs_usage` / `dtrace` 都要 root。Linux 有 `/proc/<pid>/io`，但一半平台不可得，宁缺毋滥——等确定要引入一个平台助手（例如 `python3` + `libproc`）时再补。
 
 **Token 用量按 agent 各自的方言累加**——没有一种是猜的：
 
@@ -1263,7 +1272,7 @@ node test/remote.mjs   # 假 ssh 把另一台机器搬到本机：远端存储�
 
 > 这里踩到一个**假 React 的保真度缺口**：它不比较依赖数组、也不 memo 化 `useCallback`，所以每次渲染都会重跑 effect，把点击刚做出的选择清掉。真实 React 不会（依赖 `[load, environmentId]` 没变）。修法是交互后的断言**只渲染、不跑 effect**——注释写在测试里，免得下一个人以为是产品 bug。
 
-它还**渲染实时模式**（用一个合成的 preview 响应，不依赖这台机器当下在跑什么），断言那张卡带着**两个动作**、**可拖拽**、并且 IN / OUT / 来源三者都渲染出来；**每个项目表头恰好四个控件**（VS Code / 新建会话 / 置顶 / 删除）且都带 tooltip、**每个项目表头都显示了真实的最近交互时间**、以及**打开时恰好一个项目是展开的**（其余收起的那个默认）。
+它还**渲染实时模式**（用一个合成的 preview 响应，不依赖这台机器当下在跑什么），断言那张卡带着**两个动作**、**可拖拽**、并且 IN / OUT / 来源三者都渲染出来；合成数据里放了**两个**运行中的会话，一个带进程资源、一个没有（DSH 那种跑在应用进程里的），于是**「有独立进程才显示 CPU/内存」这条分支被断言，而不是被假设**；**每个项目表头恰好四个控件**（VS Code / 新建会话 / 置顶 / 删除）且都带 tooltip、**每个项目表头都显示了真实的最近交互时间**、以及**打开时恰好一个项目是展开的**（其余收起的那个默认）。
 
 `smoke` 按 Cordis 的真实调用方式驱动宿主半边（`apply(ctx)` → 抓取注册的路由 → 发真实 `Request`），断言：清单非空且按时间倒序、每张卡字段完整（含 `running`/`subagent` 布尔与 `live` 证据）、每个有会话的 agent 都能产出含 `## User` 的 transcript、**`status` 轮询覆盖清单里的每一个 key 且与 `runningCount` 一致**、**任何被判为「运行中」的卡都必须给出证据来源**、`continue` 必须落在当前工作区内、未知 key/op 返回结构化错误、重复 `apply()` 不因路由已注册而抛出。
 

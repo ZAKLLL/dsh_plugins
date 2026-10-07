@@ -373,6 +373,9 @@ async function scanAgentProcesses() {
         cwd: null,
         // How long the process has been up, straight from the process table.
         startedAt: elapsed === null ? null : now - elapsed * 1000,
+        // And what it is costing right now: CPU percentage and resident memory.
+        cpuPercent: row.cpuPercent,
+        rssKb: row.rssKb,
       });
     }
   } catch {
@@ -2567,6 +2570,11 @@ async function dispatch(payload, ctx) {
         pid: card.live?.pid ?? null,
         startedAt: card.process?.startedAt ?? null,
         elapsedMs: card.process?.startedAt == null ? null : Date.now() - card.process.startedAt,
+        // What the process is costing, read from the same table as its uptime.
+        // Null when there is no separate process to measure — a DSH session runs
+        // inside this one, and a cmux-latched session may have no live row.
+        cpuPercent: card.process?.cpuPercent ?? null,
+        rssKb: card.process?.rssKb ?? null,
         tokens: reading?.tokens ?? null,
         model: reading?.model ?? null,
         models: reading?.models ?? null,

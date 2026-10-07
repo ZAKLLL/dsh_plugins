@@ -370,7 +370,20 @@ try {
     `a running session must report how long it has been up: ${piPreview.elapsedMs}`,
   );
   assert.ok(piPreview.pid > 0, "and the process it belongs to");
-  console.log(`preview: pi tokens ${tokens.total} summed, up for ${Math.round(piPreview.elapsedMs / 1000)}s`);
+  // The resource columns come from that same process row: a CPU percentage (0 is
+  // a real answer for a sleeping process) and a resident size that is not.
+  assert.ok(
+    Number.isFinite(piPreview.cpuPercent),
+    `a running session must report a CPU percentage: ${piPreview.cpuPercent}`,
+  );
+  assert.ok(
+    Number.isFinite(piPreview.rssKb) && piPreview.rssKb > 0,
+    `a running session must report resident memory: ${piPreview.rssKb}`,
+  );
+  console.log(
+    `preview: pi tokens ${tokens.total} summed, up for ${Math.round(piPreview.elapsedMs / 1000)}s, ` +
+      `${piPreview.cpuPercent}% CPU, ${Math.round(piPreview.rssKb / 1024)} MB`,
+  );
 
   // An agent with no notion of mentions references its own store artifact
   // instead, which is what makes the action available for every agent.

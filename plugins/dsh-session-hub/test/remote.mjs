@@ -318,12 +318,18 @@ check(missingStat instanceof Error, "stat on a missing file rejects, so callers 
  * session — so it is worth exercising through the fake ssh, where the "remote"
  * process table is this machine's.
  */
-equal(parseProcesses("  1 04-08:26:09 /sbin/launchd\n").length, 1, "a plain ps line parses");
-const parsedRow = parseProcesses("  492       08:00 /System/Library/x.app/Contents/MacOS/x -t 15")[0];
+equal(parseProcesses("  1 04-08:26:09  0.0  23344 /sbin/launchd\n").length, 1, "a plain ps line parses");
+const parsedRow = parseProcesses("  492       08:00  12.5  10240 /System/Library/x.app/Contents/MacOS/x -t 15")[0];
 equal(parsedRow.pid, 492, "the pid is read");
 equal(parsedRow.etime, "08:00", "the elapsed-time field is read");
+equal(parsedRow.cpuPercent, 12.5, "the CPU percentage is read");
+equal(parsedRow.rssKb, 10240, "the resident size is read, in kilobytes");
 equal(parsedRow.executable, "x", "the executable is taken as a basename, because a shebang script reports sh");
 equal(parsedRow.args, "-t 15", "and the arguments are everything after it");
+// A process with no rusage to report — a zombie — prints `-` in both columns.
+const zombieRow = parseProcesses("  7  00:01  -  -  (x) <defunct>")[0];
+equal(zombieRow.cpuPercent, null, "a `-` CPU column is unknown, not zero");
+equal(zombieRow.rssKb, null, "and the same for the memory column");
 equal(parseProcesses("garbage\n\n").length, 0, "anything that is not a process row is dropped");
 
 const remoteHost = createRemoteHost({ alias: "fake", id: "fake", label: "Fake remote" });
@@ -336,6 +342,10 @@ check(
 check(
   remoteProcesses.some((row) => row.executable === "node" || row.args.includes("node")),
   "this machine is running node, and the fake remote runs here",
+);
+check(
+  remoteProcesses.some((row) => Number.isFinite(row.rssKb) && row.rssKb > 0),
+  "and the resource columns come back populated, not as nulls",
 );
 
 const remoteCwd = await remoteHost.cwdOf(process.pid);
@@ -678,7 +688,7 @@ check(toRemote.body.ok === true, "the fake machine must be selectable again");
 await call({ op: "environment", action: "probe" });
 
 const psFile = join(scratch, "remote-ps.txt");
-await writeFile(psFile, "  4242 00:30 /bin/sh /tmp/gemini --resume remote-gemini-1\n", "utf8");
+await writeFile(psFile, "  4242 00:30  0.0  20480 /bin/sh /tmp/gemini --resume remote-gemini-1\n", "utf8");
 process.env.FAKE_PS_FILE = psFile;
 
 const live = await call({ op: "list", refresh: true });

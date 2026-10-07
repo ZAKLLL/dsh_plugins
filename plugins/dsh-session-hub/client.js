@@ -156,6 +156,8 @@ window.__ModuleLoader__.load({
       liveHint: "Select a tile for detail",
       detailDir: "Directory",
       detailUptime: "Up for",
+      detailCpu: "CPU",
+      detailMem: "Memory",
       detailPid: "Process",
       detailTokens: "Tokens",
       detailWaiting: "Waiting",
@@ -353,6 +355,8 @@ window.__ModuleLoader__.load({
       liveHint: "点方块看详情",
       detailDir: "目录",
       detailUptime: "运行时长",
+      detailCpu: "CPU",
+      detailMem: "内存",
       detailPid: "进程",
       detailTokens: "Token 用量",
       detailWaiting: "等待中",
@@ -559,6 +563,8 @@ window.__ModuleLoader__.load({
 .sh-tile-head{align-items:center;gap:5px;min-width:0;display:flex}
 .sh-tile-title{color:var(--dsw-alias-label-primary);font-size:12px;line-height:16px;min-width:0;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;white-space:normal}
 .sh-tile-proj{color:var(--dsw-alias-label-tertiary);font-size:10px;line-height:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.sh-tile-res{color:var(--dsw-alias-label-secondary);align-items:center;gap:4px;min-width:0;font-size:10px;line-height:13px;font-variant-numeric:tabular-nums;display:flex;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sh-tile-res-sep{color:var(--dsw-alias-label-tertiary);flex:none}
 .sh-tile-foot{margin-top:auto;align-items:center;gap:5px;display:flex;min-width:0}
 .sh-tile .sh-icon-btn{width:18px;height:18px}
 .sh-row-title-open{cursor:pointer}
@@ -1111,6 +1117,22 @@ window.__ModuleLoader__.load({
       if (value < 1000) return String(value);
       if (value < 1000000) return `${(value / 1000).toFixed(value < 10000 ? 1 : 0)}k`;
       return `${(value / 1000000).toFixed(1)}M`;
+    }
+
+    /** CPU percentage, one decimal — the process table's own resolution. */
+    function formatCpu(percent) {
+      return Number.isFinite(percent) ? `${percent.toFixed(1)}%` : "\u2014";
+    }
+
+    /**
+     * Resident memory, kept coarse. The process table reports kilobytes on both
+     * platforms, so the only real decision is where to stop counting bytes.
+     */
+    function formatMemory(kb) {
+      if (!Number.isFinite(kb) || kb <= 0) return "\u2014";
+      if (kb < 1024) return `${Math.round(kb)} KB`;
+      if (kb < 1024 * 1024) return `${Math.round(kb / 1024)} MB`;
+      return `${(kb / (1024 * 1024)).toFixed(1)} GB`;
     }
 
     function slugify(text, max = 40) {
@@ -4052,6 +4074,10 @@ window.__ModuleLoader__.load({
       function LiveTile({ session, selected, onSelect, onOpen, transcriptCache, onDragState }) {
         const { prefetch, onDragStart, onDragEnd } = useSessionDrag({ card: session, transcriptCache, onDragState });
         const pending = session.pending ?? null;
+        // A tile is where "what is it costing" belongs next to "what is it doing",
+        // but a session with no separate process (an in-app DSH one) has nothing
+        // to report, and an empty row would read as zero rather than as "unknown".
+        const hasResource = Number.isFinite(session.cpuPercent) || Number.isFinite(session.rssKb);
 
         return h(
           "div",
@@ -4101,6 +4127,14 @@ window.__ModuleLoader__.load({
           // The title is the point of a tile: without it the grid says "something
           // is running" but not what.
           h("span", { className: "sh-tile-title" }, session.title),
+          hasResource &&
+            h(
+              "div",
+              { className: "sh-tile-res" },
+              h("span", { className: "sh-tile-cpu" }, formatCpu(session.cpuPercent)),
+              h("span", { className: "sh-tile-res-sep" }, "\u00b7"),
+              h("span", { className: "sh-tile-mem" }, formatMemory(session.rssKb)),
+            ),
           h(
             "div",
             { className: "sh-tile-foot" },
@@ -4202,6 +4236,9 @@ window.__ModuleLoader__.load({
           h("div", { className: "sh-lp-title" }, session.title),
           h(DetailLine, { label: t("detailDir"), value: session.cwd ?? "\u2014", mono: true }),
           h(DetailLine, { label: t("detailUptime"), value: uptimeText }),
+          // Resource cost sits with uptime: both come from the same process row.
+          h(DetailLine, { label: t("detailCpu"), value: formatCpu(session.cpuPercent) }),
+          h(DetailLine, { label: t("detailMem"), value: formatMemory(session.rssKb) }),
           h(DetailLine, { label: t("detailModel"), value: session.model ?? "\u2014" }),
           h(DetailLine, { label: t("detailTokens"), value: tokensText }),
           // A session that switched models shows each one's own usage; a single

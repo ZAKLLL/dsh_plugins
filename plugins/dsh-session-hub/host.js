@@ -34,6 +34,9 @@ import { localHome } from "./shared.js";
  * @typedef {object} ProcessRow
  * @property {number} pid
  * @property {string} etime `ps` elapsed-time field, as printed.
+ * @property {number|null} cpuPercent `ps` CPU percentage; null when unreadable.
+ * @property {number|null} rssKb Resident set size in kilobytes, as `ps` reports
+ *   it on both platforms; null when the process is gone or reports `-`.
  * @property {string} executable Basename of the command's first token.
  * @property {string} args Everything after it.
  */
@@ -88,19 +91,28 @@ function localExec(script, { timeoutMs = 20000, maxBuffer = 64 * 1024 * 1024 } =
 /**
  * The process table, as one command on every platform this runs on.
  *
- * Verified to print the same three fields with the same shapes on macOS and on
+ * Verified to print the same five fields with the same shapes on macOS and on
  * Linux, so there is no platform branch here — and `etime` is one of `MM:SS`,
- * `HH:MM:SS` or `DD-HH:MM:SS` on both.
+ * `HH:MM:SS` or `DD-HH:MM:SS` on both. `pcpu` and `rss` are the resource
+ * columns: CPU percentage and resident kilobytes, printed as `-` for a process
+ * that has no rusage to report (a zombie), which is why they are parsed as
+ * nullable numbers rather than assumed.
  */
-const PS_COMMAND = "ps -eo pid=,etime=,args= 2>/dev/null";
+const PS_COMMAND = "ps -eo pid=,etime=,pcpu=,rss=,args= 2>/dev/null";
+
+/** A `ps` numeric column, or null when it is `-` / not a number. */
+function psNumber(text) {
+  const value = Number(String(text ?? "").trim());
+  return Number.isFinite(value) ? value : null;
+}
 
 /**
  * Parse `ps` output into rows.
  *
- * `ps` prints ` <pid> <etime> <executable> <args…>`. The executable is taken
- * separately from the arguments because the caller matches on both: macOS
- * reports a shebang script as `/bin/sh /path/to/agent`, so the first token is
- * `sh` and matches nothing.
+ * `ps` prints ` <pid> <etime> <pcpu> <rss> <executable> <args…>`. The
+ * executable is taken separately from the arguments because the caller matches
+ * on both: macOS reports a shebang script as `/bin/sh /path/to/agent`, so the
+ * first token is `sh` and matches nothing.
  *
  * @param {string} text
  * @returns {ProcessRow[]}
@@ -108,11 +120,18 @@ const PS_COMMAND = "ps -eo pid=,etime=,args= 2>/dev/null";
 export function parseProcesses(text) {
   const rows = [];
   for (const line of String(text ?? "").split("\n")) {
-    const match = /^\s*(\d+)\s+(\S+)\s+(\S+)\s*(.*)$/.exec(line);
+    const match = /^\s*(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*(.*)$/.exec(line);
     if (match === null) continue;
     const pid = Number(match[1]);
     if (!Number.isInteger(pid) || pid <= 0) continue;
-    rows.push({ pid, etime: match[2], executable: basename(match[3]), args: match[4] ?? "" });
+    rows.push({
+      pid,
+      etime: match[2],
+      cpuPercent: psNumber(match[3]),
+      rssKb: psNumber(match[4]),
+      executable: basename(match[5]),
+      args: match[6] ?? "",
+    });
   }
   return rows;
 }

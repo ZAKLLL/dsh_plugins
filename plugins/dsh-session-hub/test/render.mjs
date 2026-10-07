@@ -251,6 +251,31 @@ const FAKE_LIVE = {
   },
   tokens: { input: 5719, output: 335, cacheRead: 1024, cacheWrite: 0, total: 7078 },
   pending: { kind: "approval", label: "plugin_manager", count: 1 },
+  cpuPercent: 12.5,
+  rssKb: 512 * 1024,
+};
+
+/**
+ * A second running agent with no separate process to measure — a DSH session
+ * lives inside this one. It exists so the "nothing to report" branch is
+ * asserted rather than assumed: that tile must show no resource row at all.
+ */
+const FAKE_LIVE_PLAIN = {
+  ...FAKE_LIVE,
+  key: "dsh:/tmp/render-fixture-inapp.jsonl",
+  agent: "dsh",
+  agentLabel: "DSH",
+  title: "in-app session",
+  sessionId: "00000000-0000-4000-8000-000000000001",
+  pid: null,
+  startedAt: null,
+  elapsedMs: null,
+  model: null,
+  models: null,
+  tokens: null,
+  pending: null,
+  cpuPercent: null,
+  rssKb: null,
 };
 
 const FAKE_MESSAGES = {
@@ -330,7 +355,7 @@ const stubFetch = async (url, init) => {
       return Response.json({ ok: true, kind: "terminal-command", command: answerOpenAsCommand, cwd: "/tmp", sessionId: "s" });
     }
     if (payload.op === "preview") {
-      return Response.json({ ok: true, runningCount: 1, sessions: [FAKE_LIVE] });
+      return Response.json({ ok: true, runningCount: 2, sessions: [FAKE_LIVE, FAKE_LIVE_PLAIN] });
     }
     // The reader's shape is asserted here, so it is supplied here: one turn with
     // working-out, one compaction, one plain exchange.
@@ -704,7 +729,7 @@ for (let attempt = 0; attempt < 20; attempt += 1) {
 }
 
 const tiles = hostElements(live.tree, "sh-tile");
-assert.equal(tiles.length, 1, "the seeded preview must render one tile");
+assert.equal(tiles.length, 2, "every running agent must render a tile");
 assert.equal(tiles[0].props.draggable, true, "a tile must drag into the composer");
 assert.equal(typeof tiles[0].props.onDragStart, "function");
 assert.equal(typeof tiles[0].props.onPointerEnter, "function", "a tile must prefetch on hover");
@@ -713,13 +738,26 @@ assert.ok(
   flatten(tiles[0]).some((node) => node.props?.className === "sh-tile-badge sh-tile-badge-wait"),
   "a session waiting on approval must be badged on its tile",
 );
+// What a running agent is costing belongs on the tile that says what it is
+// doing, and the kilobytes the process table reports must read as memory.
+const resourceRows = hostElements(live.tree, "sh-tile-res");
+assert.equal(resourceRows.length, 1, "only the session with its own process reports resources");
+assert.ok(flatten(tiles[0]).includes(resourceRows[0]), "and that row is on that session's tile");
+const resourceText = textOf(resourceRows[0]);
+assert.ok(resourceText.includes("12.5%"), `the tile must show CPU: ${resourceText}`);
+assert.ok(resourceText.includes("512 MB"), `the tile must show resident memory: ${resourceText}`);
+assert.ok(
+  hostElements(tiles[1], "sh-tile-res").length === 0,
+  "a session with no separate process must show no resource row, not a zero",
+);
 // The title is what makes a tile useful: without it the grid only says that
 // something is running, not what.
 const tileTitleNodes = flatten(live.tree).filter(
   (node) => typeof node.props?.className === "string" && node.props.className.split(/\s+/).includes("sh-tile-title"),
 );
-assert.equal(tileTitleNodes.length, 1, "every tile must carry the session title");
+assert.equal(tileTitleNodes.length, 2, "every tile must carry the session title");
 assert.equal(textOf(tileTitleNodes[0]), FAKE_LIVE.title, "the tile must show that session's own title");
+assert.equal(textOf(tileTitleNodes[1]), FAKE_LIVE_PLAIN.title, "and the plain one its own");
 assert.ok(
   flatten(live.tree).some((node) => typeof node.props?.className === "string" && node.props.className.split(/\s+/).includes("sh-tile-head")),
   "a tile must lay its agent and duration out on a head row",
@@ -755,6 +793,10 @@ const lineText = hostElements(live.tree, "sh-lp-v").map(textOf);
 const joined = [...lineText, ...hostElements(live.tree, "sh-lp-k").map(textOf)].join(" | ");
 assert.ok(joined.includes(FAKE_LIVE.cwd), `the detail must show the directory: ${joined}`);
 assert.ok(/5m/.test(joined), `the detail must show how long it has been up: ${joined}`);
+// CPU and memory are the same process row's other two columns, so they belong
+// next to the uptime and must be formatted, not printed raw.
+assert.ok(joined.includes("12.5%"), `the detail must show CPU usage: ${joined}`);
+assert.ok(joined.includes("512 MB"), `the detail must show resident memory: ${joined}`);
 for (const label of ["tokIn", "tokOut", "tokTotal"]) {
   assert.ok(joined.includes(label), `the detail must break the token total down: ${joined}`);
 }
@@ -778,7 +820,7 @@ assert.ok(
   flatten(detail[0]).some((node) => typeof node.props?.className === "string" && node.props.className.includes("sh-lp-mono")),
   "the directory must be rendered as a path, not prose",
 );
-console.log(`live: 1 tile, 1 detail panel, ${liveButtons.length} actions, drag enabled, source stated`);
+console.log(`live: 2 tiles, 1 detail panel, ${liveButtons.length} actions, drag enabled, CPU/memory shown, source stated`);
 
 // ---- the reader -----------------------------------------------------
 // The payload is synthetic (see FAKE_MESSAGES), so the assertions below describe
