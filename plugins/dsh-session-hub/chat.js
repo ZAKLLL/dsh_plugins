@@ -56,9 +56,28 @@ export async function openAcpChat(options) {
   };
 
   try {
-    const opened = sessionId === undefined || sessionId === null || sessionId === ""
-      ? await acp.newSession(cwd)
-      : await acp.loadSession(sessionId, cwd);
+    // The handshake first: ACP puts it before every other method, and its answer
+    // is what says *how* an existing session can be continued. This client used
+    // to skip it, which only works against an agent that happens to tolerate it.
+    const hello = await acp.ensureInitialized();
+    const capabilities = hello?.agentCapabilities ?? acp.capabilities ?? {};
+    const continuing = sessionId !== undefined && sessionId !== null && sessionId !== "";
+
+    let opened;
+    if (!continuing) {
+      opened = await acp.newSession(cwd);
+    } else if (capabilities.loadSession === true) {
+      opened = await acp.loadSession(sessionId, cwd);
+    } else if (capabilities.sessionCapabilities?.resume !== undefined) {
+      // `session/resume` exists because replaying a whole transcript is not
+      // always wanted — or implemented. DSH's own server is in this group, and it
+      // answers `session/load` with "Method not found".
+      opened = await acp.resumeSession(sessionId, cwd);
+    } else {
+      throw new Error(
+        `${provider} cannot continue an existing session: it offers neither session/load nor session/resume`,
+      );
+    }
     acpSessionId = opened?.sessionId ?? sessionId ?? null;
   } catch (error) {
     // A conversation that never opened must not leave a half-built view behind,

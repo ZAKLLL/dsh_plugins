@@ -125,6 +125,32 @@ const start = (options = {}) =>
   await new Promise((resolve) => setTimeout(resolve, 120));
 }
 
+/* ---- the handshake happens once, and is where capabilities come from - */
+{
+  const acp = start({ args: [FAKE, "--one-initialize", "--resume-only"] });
+  check(acp.capabilities === null, "before the handshake there is nothing to read");
+  const hello = await acp.ensureInitialized();
+  const again = await acp.ensureInitialized();
+  check(again === hello, "and asking again must be the same handshake, not a second one");
+  check(
+    acp.capabilities?.sessionCapabilities?.resume !== undefined,
+    `the answer is where an agent says how a session can be continued: ${JSON.stringify(acp.capabilities)}`,
+  );
+  // DSH's shape: resume answers, load does not.
+  const resumed = await acp.resumeSession("existing-session-1", "/tmp/selftest-workspace");
+  check(resumed?.configOptions !== undefined, "session/resume is answered by an agent that declares it");
+  let refused = null;
+  try {
+    await acp.loadSession("existing-session-1", "/tmp/selftest-workspace");
+  } catch (error) {
+    refused = error;
+  }
+  check(refused !== null, "and session/load is refused by the same agent, as it is on DSH");
+  console.log("  handshake: sent once, capabilities kept, resume and load told apart");
+  acp.stop();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+}
+
 /* ---- a cold start is not a hung agent ------------------------------- */
 {
   // `npx` downloading itself, or DSH installing its own profile, means the first

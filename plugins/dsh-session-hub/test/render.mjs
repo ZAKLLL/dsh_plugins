@@ -1030,7 +1030,16 @@ assert.equal(typeof readerModel[0].props.title, "string", "with a tooltip");
   const chatWay = hostElements(picker.tree, "sh-way").find((button) => textOf(button).includes("wayChat"));
   assert.ok(chatWay !== undefined, "the picker must offer the chat way for an agent with an ACP server");
 
-  await chatWay.props.onClick();
+  // Mid-flight, not after: a first start on a machine that has never run the
+  // agent can take minutes (an `npx` fetch, then the agent's own profile
+  // install), and silent disabled buttons for that long read as a hang.
+  const opening = chatWay.props.onClick();
+  const openingView = render(WayDialog, {});
+  assert.ok(
+    hostElements(openingView.tree, "sh-ways-busy").length > 0,
+    "while the agent is starting, the picker must say so",
+  );
+  await opening;
   const created = viewSessions[0];
   assert.ok(created !== undefined, "opening a chat must create the view session it renders in");
   assert.equal(created.header.agentPreset !== undefined, true, "and record which agent it came from");

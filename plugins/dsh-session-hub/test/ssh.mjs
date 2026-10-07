@@ -55,12 +55,20 @@ const command = acpRemoteCommand("/home/zakl/zakl_jvs", "npx", ["-y", "--package
   const remote = acpRemoteCommand("/home/zakl/zakl_jvs", declaration.command, declaration.args);
   const script = unquote(remote.slice('exec "$SHELL" -lc '.length));
   check(script !== null, "DSH's server travels as one quoted word like any other");
+  // The wrapper is a *program* — a shell script with quotes, spaces and a
+  // `$(...)` in it — so what matters is that the whole thing lands as one word
+  // and that the pinned command is inside it.
   check(
-    script.includes("'npx' '-y' '--package=@deepseek-ai/dsh@0.2.0-rc.2' 'dsh' 'acp'"),
-    `the pinned npx word must arrive intact: ${script.slice(-90)}`,
+    script.includes(`'sh' '-c' ${shq(declaration.args.at(-1))}`),
+    `the probe script must arrive as one word: ${script.slice(-120)}`,
+  );
+  check(
+    declaration.args.at(-1).includes("--package=@deepseek-ai/dsh@0.2.0-rc.2") &&
+      script.includes("dsh acp"),
+    "with the pinned command still in it",
   );
   check(script.startsWith("cd '/home/zakl/zakl_jvs' && exec "), "and run in that machine's workspace, not this one");
-  console.log("  dsh: npx dsh acp arrives over ssh, pinned and quoted");
+  console.log("  dsh: the probe + npx dsh acp arrives over ssh as one word");
 }
 
 /* ---- quoting that has to survive a round trip ----------------------- */

@@ -169,8 +169,17 @@ export function connectAcp(options) {
     if (entry === undefined) return;
     pending.delete(id);
     if (outcome.error !== undefined && outcome.error !== null) {
-      const error = new Error(outcome.error.message ?? `${entry.method} failed`);
+      // Agents put the actionable half of a failure in `data.details` (a state
+      // name, a refused path, a driver stack). "Internal error" on its own is a
+      // dead end, and this is the message a person will read in the panel:
+      // DSH says `session "…" is already owned by an active write handle` there,
+      // which is the whole explanation of why a chat could not open.
+      const details = outcome.error.data?.details;
+      const error = new Error(
+        `${outcome.error.message ?? `${entry.method} failed`}${typeof details === "string" && details !== "" ? ` — ${details}` : ""}`,
+      );
       error.code = outcome.error.code;
+      error.data = outcome.error.data;
       entry.reject(error);
     } else {
       entry.resolve(outcome.result);
@@ -250,6 +259,9 @@ export function connectAcp(options) {
     for (const listener of listeners.stderr) listener(text);
   });
 
+  /** `agentCapabilities` from the handshake, once there has been one. */
+  let capabilities = {};
+
   const onExit = (code, signal) => {
     closed = true;
     const firstLine = stderrHead.split("\n").map((line) => line.trim()).find((line) => line !== "") ?? "";
@@ -263,8 +275,35 @@ export function connectAcp(options) {
   child.on("exit", onExit);
   child.on("error", (error) => onExit(null, error.message));
 
-  return {
+  /**
+   * The handshake, sent once and remembered.
+   *
+   * ACP puts `initialize` before everything else, and the answer is where the
+   * agent says what it can do — `loadSession` or `session/resume`, and which of
+   * them exists decides how an existing session is continued. Asking twice would
+   * be a protocol violation; never asking (which this client used to do) works
+   * only against agents that happen to tolerate it.
+   */
+  let handshake = null;
+  const ensureInitialized = () => {
+    if (handshake === null) {
+      handshake = handle.initialize().catch((error) => {
+        // A failed handshake is not remembered: a retry should ask again rather
+        // than hand back the same rejection forever.
+        handshake = null;
+        throw error;
+      });
+    }
+    return handshake;
+  };
+
+  const handle = {
     child,
+    ensureInitialized,
+    /** What the agent said it can do, once the handshake has happened. */
+    get capabilities() {
+      return handshake === null ? null : capabilities;
+    },
     /** Agent progress: `session/update` notifications, as they arrive. */
     onUpdate(listener) {
       listeners.update.push(listener);
@@ -287,8 +326,8 @@ export function connectAcp(options) {
     },
 
     /** The handshake. Everything else waits on this — and it may be a cold start. */
-    initialize(clientInfo = { name: "dsh-session-hub", version: "0.0.0" }) {
-      return request(
+    async initialize(clientInfo = { name: "dsh-session-hub", version: "0.0.0" }) {
+      const answer = await request(
         AGENT_METHOD.initialize,
         {
           protocolVersion: PROTOCOL_VERSION,
@@ -297,6 +336,8 @@ export function connectAcp(options) {
         },
         initializeTimeoutMs,
       );
+      capabilities = answer?.agentCapabilities ?? {};
+      return answer;
     },
     authenticate(methodId) {
       return request(AGENT_METHOD.authenticate, { methodId });
@@ -304,9 +345,20 @@ export function connectAcp(options) {
     newSession(sessionCwd, mcpServers = []) {
       return request(AGENT_METHOD.newSession, { cwd: sessionCwd, mcpServers });
     },
-    /** Continue a session that already exists on the agent's side. */
+    /** Continue a session that already exists on the agent's side, replaying it. */
     loadSession(sessionId, sessionCwd, mcpServers = []) {
       return request(AGENT_METHOD.loadSession, { sessionId, cwd: sessionCwd, mcpServers });
+    },
+    /**
+     * Continue an existing session *without* replaying it.
+     *
+     * The v1 successor to `session/load`, and not an alias: the answer has no
+     * transcript in it, so the view stays empty until the agent speaks. DSH's own
+     * server offers exactly this one — it declares `sessionCapabilities.resume`
+     * and answers `session/load` with "Method not found".
+     */
+    resumeSession(sessionId, sessionCwd, mcpServers = []) {
+      return request(AGENT_METHOD.resume, { sessionId, cwd: sessionCwd, mcpServers });
     },
     listSessions() {
       return request(AGENT_METHOD.list, {});
@@ -332,4 +384,6 @@ export function connectAcp(options) {
       }
     },
   };
+
+  return handle;
 }

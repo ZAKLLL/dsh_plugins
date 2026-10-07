@@ -107,6 +107,50 @@ const agentFor = (sessionId, options = {}) =>
   console.log("  stop: idempotent");
 }
 
+/* ---- an agent that offers only `session/resume` --------------------- */
+// DSH's own server is this shape: it declares `sessionCapabilities.resume` and
+// answers `session/load` with "Method not found". Which method is used is
+// therefore a *capability* question, not a preference.
+{
+  const sessions = fakeSessions();
+  const acp = agentFor(undefined, { args: [FAKE, "--resume-only"] });
+  const chat = await openAcpChat({
+    sessions,
+    acp,
+    cwd: "/tmp/selftest-workspace",
+    sessionId: "existing-session-1",
+    provider: "dsh",
+    preset: "dsh",
+  });
+  check(chat.acpSessionId === "existing-session-1", "a resume keeps the native id, even with no transcript in the answer");
+  check(sessions.created.length === 1, "and still creates exactly one view");
+  await chat.prompt("hello");
+  check(
+    sessions.created[0].session.ofType("assistant/message").length === 1,
+    "a resumed conversation must be able to answer the next turn",
+  );
+  console.log("  resume: an agent without session/load is continued by session/resume");
+  chat.stop();
+}
+
+/* ---- an agent that cannot continue anything ------------------------- */
+{
+  const sessions = fakeSessions();
+  const acp = agentFor(undefined, { args: [FAKE, "--no-continue"] });
+  let threw = null;
+  try {
+    await openAcpChat({ sessions, acp, cwd: "/tmp/selftest-workspace", sessionId: "existing-1", provider: "mystery" });
+  } catch (error) {
+    threw = error;
+  }
+  check(threw !== null, "an agent that can continue nothing must refuse, not quietly start a new conversation");
+  check(
+    /neither session\/load nor session\/resume/.test(String(threw?.message)),
+    `and name what is missing: ${threw?.message}`,
+  );
+  console.log(`  refusal: ${threw.message}`);
+}
+
 /* ---- starting a fresh conversation ---------------------------------- */
 {
   const sessions = fakeSessions();

@@ -7,7 +7,8 @@
  * agent knows it by, and the two cases it must refuse.
  */
 
-import { mkdtemp } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +16,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 import dshAdapter from "../sources/dsh.js";
+import codexAdapter from "../sources/codex.js";
 import opencodeAdapter from "../sources/opencode.js";
 import { acpCommandFor, chatTranscript, openWaysFor } from "../ops/chat.js";
 
@@ -229,16 +231,28 @@ console.log(`  stop: reported, idempotent, and a closed conversation refuses`);
     `DSH ships its own ACP server, so its sessions must offer a chat: ${JSON.stringify(dshCard?.ways)}`,
   );
   // The declaration itself, read without the test's override: a panel on another
-  // machine has no `dsh` to find, so it is started the way the other four are.
+  // machine has no `dsh` to find, so it is started through `npx` like the rest —
+  // behind a probe, because DSH's CLI exits *silently* on a runtime it cannot run
+  // on, which from here looks exactly like an agent that hung.
   const dshDeclaration = acpCommandFor(dshAdapter, {});
-  check(dshDeclaration?.command === "npx", `DSH's server must start through npx, got ${JSON.stringify(dshDeclaration)}`);
+  check(dshDeclaration?.command === "sh", `DSH's server must start through a shell probe, got ${JSON.stringify(dshDeclaration)}`);
+  const dshScript = dshDeclaration?.args?.at(-1) ?? "";
   check(
-    typeof dshDeclaration?.args?.find((part) => part.startsWith("--package=@deepseek-ai/dsh@")) === "string",
+    dshScript.includes("--package=@deepseek-ai/dsh@0.2.0-rc.2"),
     "pinned to the DSH this plugin is built against, because that is whose store it resumes",
   );
+  check(/exec npx [\s\S]*dsh acp$/.test(dshScript), `and boot DSH's own acp profile: ${dshScript.slice(-60)}`);
+  // Its cold start is minutes, measured (4m39s for `npx` to fetch DSH on a cold
+  // npm cache, then its own profile install), and it must not be judged by the
+  // clock that catches a hung agent.
   check(
-    dshDeclaration.args.slice(-2).join(" ") === "dsh acp",
-    `and boot DSH's own acp profile, got ${JSON.stringify(dshDeclaration.args.slice(-2))}`,
+    dshDeclaration.initializeTimeoutMs >= 300000,
+    `DSH's first start needs a long clock, got ${dshDeclaration.initializeTimeoutMs}`,
+  );
+  check(codexWays.includes("chat"), "codex keeps its own server");
+  check(
+    acpCommandFor(codexAdapter, {}).initializeTimeoutMs === undefined,
+    "a thin npx wrapper must keep the core's default clock",
   );
   // An adapter with no server still has to say so, which is what keeps this from
   // becoming a menu of things that cannot work.
@@ -250,10 +264,58 @@ console.log(`  stop: reported, idempotent, and a closed conversation refuses`);
   console.log(`  ways: ${codexWays.join(" · ")} · dsh: chat + terminal`);
 }
 
+/* ---- the probe wrapper, run by a real shell ------------------------- */
+{
+  // Two fake `node`s and a fake `npx`, because this is the one part of the
+  // declaration that is a *program*: it has to refuse on a runtime DSH cannot
+  // run on (silently exiting is what it does there) and boot exactly the pinned
+  // command when the runtime is fine.
+  const bin = await mkdtemp(join(tmpdir(), "dsh-session-hub-dshprobe-"));
+  for (const [name, body] of [
+    ["old/node", "#!/bin/sh\nexit 1\n"],
+    ["old/npx", "#!/bin/sh\necho should-not-run\nexit 9\n"],
+    // Answers the probe silently, and `node -v` like a real one would.
+    ["new/node", "#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then echo v25.0.0; fi\nexit 0\n"],
+    ["new/npx", "#!/bin/sh\nprintf '%s ' \"$@\"\n"],
+  ]) {
+    const at = join(bin, name);
+    await mkdir(dirname(at), { recursive: true });
+    await writeFile(at, body, { mode: 0o755 });
+  }
+  const declaration = acpCommandFor(dshAdapter, {});
+  const script = declaration.args.at(-1);
+
+  const refuse = spawnSync("/bin/sh", ["-c", script], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: `${join(bin, "old")}:${process.env.PATH}` },
+  });
+  check(refuse.status === 127, `a runtime without import.meta.main must refuse loudly, got ${refuse.status}`);
+  check(
+    /needs a Node with import\.meta\.main/.test(String(refuse.stderr)),
+    `and say why, got ${JSON.stringify(String(refuse.stderr).slice(0, 160))}`,
+  );
+
+  const boot = spawnSync("/bin/sh", ["-c", script], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: `${join(bin, "new")}:${process.env.PATH}` },
+  });
+  check(boot.status === 0, `a good runtime must boot it, got ${boot.status}`);
+  check(
+    boot.stdout.trim() === "-y --package=@deepseek-ai/dsh@0.2.0-rc.2 dsh acp",
+    `and pass the pinned argv through untouched: ${JSON.stringify(boot.stdout.trim())}`,
+  );
+  console.log("  dsh probe: refuses loudly on an old Node, boots the pinned command otherwise");
+}
+
 /* ---- a DSH session is driven over its own server -------------------- */
 {
   // Over the fake server (the override above), but through the real op: this is
-  // the path a session on another machine takes, end to end.
+  // the path a session on another machine takes, end to end. The fake is put into
+  // DSH's own shape here — `session/resume`, no `session/load` — because that is
+  // what the real server declares, and it is the difference between opening and
+  // "Method not found".
+  const restore = process.env.DSH_SESSION_HUB_ACP;
+  process.env.DSH_SESSION_HUB_ACP = JSON.stringify([process.execPath, join(HERE, "fake-acp.mjs"), "--resume-only"]);
   const dshCard = list.sessions.find((session) => session.agent === "dsh");
   const dsh = await call({ op: "chat", action: "open", key: dshCard.key });
   check(dsh.ok === true, `a DSH session must open a conversation: ${JSON.stringify(dsh).slice(0, 300)}`);
@@ -262,7 +324,8 @@ console.log(`  stop: reported, idempotent, and a closed conversation refuses`);
   check(turn.ok === true && turn.stopReason === "end_turn", `and it must answer a turn: ${JSON.stringify(turn).slice(0, 200)}`);
   const closed = await call({ op: "chat", action: "stop", key: dshCard.key });
   check(closed.ok === true && closed.stopped === true, "and close it again");
-  console.log(`  dsh: opened over its own server, answered, closed`);
+  process.env.DSH_SESSION_HUB_ACP = restore;
+  console.log(`  dsh: resumed over session/resume, answered, closed`);
 }
 
 /* ---- choosing a way, rather than falling through -------------------- */
@@ -285,12 +348,28 @@ check(unknown.ok === false && /unknown session/.test(unknown.error), `an unknown
 
 // An agent that declares no server is still refused by name, not by falling over
 // somewhere further in. Only reachable when the corpus has such an adapter.
-const serverless = list.sessions.find((session) => !(session.ways ?? []).some((way) => way.id === "chat"));
+const serverless = list.sessions.find(
+  (session) => session.subagent !== true && !(session.ways ?? []).some((way) => way.id === "chat"),
+);
 if (serverless !== undefined) {
   const noServer = await call({ op: "chat", action: "open", key: serverless.key });
   check(noServer.ok === false, `an agent with no ACP server must be refused: ${serverless.agent}`);
   check(/no ACP server/.test(String(noServer.error)), `and say why: ${noServer.error}`);
   console.log(`  refusal: ${serverless.agent} without a server → ${noServer.error}`);
+}
+
+// A delegated subagent session is not a conversation at all, so it is refused
+// before anything is started — and it is not offered the way in the first place.
+const delegated = list.sessions.find((session) => session.subagent === true);
+if (delegated !== undefined) {
+  check(
+    !(delegated.ways ?? []).some((way) => way.id === "chat"),
+    `a session delegated from another must not offer a chat: ${delegated.agent}`,
+  );
+  const refusedSubagent = await call({ op: "chat", action: "open", key: delegated.key });
+  check(refusedSubagent.ok === false, "and opening one must be refused");
+  check(/delegated/.test(String(refusedSubagent.error)), `with the reason: ${refusedSubagent.error}`);
+  console.log(`  refusal: a delegated session → ${refusedSubagent.error}`);
 }
 check(created.length === createdBeforeRefusals, "a refused open must not create a session");
 

@@ -216,24 +216,37 @@ function acpTarget(host) {
  */
 export function acpCommandFor(adapter, env = process.env) {
   // **Whether** an agent has a server is the adapter's declaration, and an
-  // override must not be able to invent one: `dsh` has no ACP server, and a
+  // override must not be able to invent one: opencode has no ACP server, and a
   // command from the environment must not silently make the panel offer a chat
   // that cannot work. The override only changes *how* the declared server starts.
   if (adapter?.acp === undefined || adapter.acp === null) return null;
+
+  const declared = {
+    command: adapter.acp.command,
+    args: [...adapter.acp.args],
+    // How long this server may take to answer `initialize` on a cold machine —
+    // the declaration's own weight, not one shared number. An `npx` wrapper is up
+    // in seconds; DSH's own profile install is minutes (measured here: 4m39s for
+    // `npx` to fetch it on a cold npm cache). Undefined means the core's default.
+    initializeTimeoutMs: adapter.acp.coldStartMs,
+    source: "adapter declaration",
+  };
 
   const override = env?.DSH_SESSION_HUB_ACP;
   if (typeof override === "string" && override.trim() !== "") {
     try {
       const parsed = JSON.parse(override);
       if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((part) => typeof part === "string")) {
-        return { command: parsed[0], args: parsed.slice(1), source: "DSH_SESSION_HUB_ACP" };
+        // The override replaces *what* runs; how heavy the launch is stays the
+        // declaration's business, so the clock does not change with it.
+        return { ...declared, command: parsed[0], args: parsed.slice(1), source: "DSH_SESSION_HUB_ACP" };
       }
     } catch {
       /* A malformed override falls back to the declaration rather than throwing
          in the middle of a click. */
     }
   }
-  return { command: adapter.acp.command, args: [...adapter.acp.args], source: "adapter declaration" };
+  return declared;
 }
 
 /**
@@ -245,7 +258,11 @@ export function acpCommandFor(adapter, env = process.env) {
 export function openWaysFor(adapter, card) {
   const ways = [];
   const acp = acpCommandFor(adapter);
-  if (acp !== null) ways.push({ id: "chat", label: "chat", source: acp.source });
+  // A subagent session is not a conversation: it is one delegation inside its
+  // parent's record, and none of the servers will resume it (DSH refuses one by
+  // name — `session is not resumable`). Offering the way and then failing is the
+  // menu this plugin promised not to build.
+  if (acp !== null && card?.subagent !== true) ways.push({ id: "chat", label: "chat", source: acp.source });
   // The same default the Host applies: an adapter with no plan can still be
   // opened in a terminal, so that way exists for every agent.
   for (const step of adapter?.openPlan?.(card) ?? [{ kind: "terminal" }]) {
@@ -319,6 +336,10 @@ export const chatOps = [
         return { ok: false, error: "this Host has no session store to render the conversation in" };
       }
 
+      if (card.subagent === true) {
+        return { ok: false, error: `${card.agentLabel} delegated this session from another one, so there is nothing to resume` };
+      }
+
       const live = chats.get(key);
 
       if (action === "prompt") {
@@ -349,6 +370,9 @@ export const chatOps = [
       const acp = connectAcp({
         command: command.command,
         args: command.args,
+        // A cold start may be minutes (see the declaration), and it must not be
+        // judged by the clock that catches a hung agent.
+        ...(command.initializeTimeoutMs === undefined ? {} : { initializeTimeoutMs: command.initializeTimeoutMs }),
         cwd,
         // The workspace, the agent's login and its own records are all on the
         // other machine, so the server is started there and only its stdio

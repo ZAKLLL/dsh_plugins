@@ -18,6 +18,17 @@ const out = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 // Argv rather than a prompt text, because it has to happen before any prompt.
 const SLOW_INITIALIZE_MS = process.argv.includes("--slow-initialize") ? 900 : 0;
 
+// Which way of continuing a session this server offers. `session/load` (with a
+// transcript) is the old one and what most adapters declare; DSH's own server
+// declares only `session/resume`; a server that declares neither is what an
+// honest refusal has to handle.
+const CONTINUE = process.argv.includes("--no-continue")
+  ? "none"
+  : process.argv.includes("--resume-only")
+    ? "resume"
+    : "load";
+
+let initializeCount = 0;
 let nextId = 1000;
 const pending = new Map();
 const request = (method, params) =>
@@ -55,9 +66,24 @@ lines.on("line", async (line) => {
   let sessionId = "fake-session";
 
   if (message.method === "initialize") {
+    // ACP puts the handshake before everything else exactly once; a client that
+    // asks twice is a bug worth catching rather than tolerating.
+    if (process.argv.includes("--one-initialize")) {
+      initializeCount += 1;
+      if (initializeCount > 1) {
+        fail(-32600, "initialize was already answered");
+        return;
+      }
+    }
     // Echo the negotiated version so a test can see what the client asked for.
+    const agentCapabilities =
+      CONTINUE === "load"
+        ? { loadSession: true }
+        : CONTINUE === "resume"
+          ? { sessionCapabilities: { list: {}, resume: {}, close: {} } }
+          : {};
     setTimeout(
-      () => reply({ protocolVersion: message.params.protocolVersion, agentCapabilities: { loadSession: true } }),
+      () => reply({ protocolVersion: message.params.protocolVersion, agentCapabilities }),
       SLOW_INITIALIZE_MS,
     );
     return;
@@ -69,8 +95,24 @@ lines.on("line", async (line) => {
   }
 
   if (message.method === "session/load") {
+    if (CONTINUE !== "load") {
+      fail(-32601, "Method not found");
+      return;
+    }
     sessionId = message.params.sessionId;
     reply({ sessionId, loaded: true, cwd: message.params.cwd });
+    return;
+  }
+
+  if (message.method === "session/resume") {
+    if (CONTINUE !== "resume") {
+      fail(-32601, "Method not found");
+      return;
+    }
+    // No transcript in the answer — that is the point of resuming rather than
+    // replaying, and the view has to cope with an empty one.
+    sessionId = message.params.sessionId;
+    reply({ configOptions: [] });
     return;
   }
 

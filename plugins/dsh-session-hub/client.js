@@ -129,6 +129,7 @@ window.__ModuleLoader__.load({
       wayApp: "Open in {label}",
       wayTerminal: "Resume in a terminal",
       waysChatNote: "Opens a second conversation: the one on screen is left alone, and the record still belongs to the agent itself — this is only its view.",
+      wayStarting: "Starting the agent… a machine that has never run it may need a few minutes the first time.",
       chatOpened: "Chatting with {label} — the record stays with it",
       modeListHint: "Every session found on this machine, grouped",
       modeLiveHint: "What the agents are doing right now",
@@ -328,6 +329,7 @@ window.__ModuleLoader__.load({
       wayApp: "用 {label} 打开",
       wayTerminal: "在终端里继续",
       waysChatNote: "会新开一条会话，你现在看的这条不动；记录仍由原 agent 自己保存——这里只是它的视图。",
+      wayStarting: "正在启动 agent……那台机器上第一次跑可能要几分钟。",
       chatOpened: "已与 {label} 开始对话——记录仍在它那边",
       modeListHint: "这台机器上找到的全部会话，按组列出",
       modeLiveHint: "各个 agent 此刻在做什么",
@@ -597,6 +599,7 @@ window.__ModuleLoader__.load({
 .sh-way-label{flex:1;min-width:0}
 .sh-way-id{color:var(--dsw-alias-label-tertiary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px}
 .sh-ways-note{margin-top:2px;line-height:1.5}
+.sh-ways-busy{color:var(--dsw-alias-label-secondary);margin-top:2px;line-height:1.5}
 .sh-acp-dock{align-items:center;gap:6px;flex-wrap:wrap;display:flex;width:100%}
 .sh-acp-dock-who{background:var(--dsw-alias-bg-layer-2);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-secondary);flex:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;padding:1px 6px}
 .sh-acp-dock-where{background:var(--dsw-alias-bg-layer-2);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-tertiary);border:1px dashed var(--dsw-alias-border-l2);flex:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;padding:1px 6px}
@@ -3764,6 +3767,10 @@ window.__ModuleLoader__.load({
                 ),
               ),
             ),
+            // Starting a server can take minutes on a machine that has never run
+            // it — an `npx` fetch, then the agent's own profile install. Silent
+            // buttons for that long read as a hang, so say so while it happens.
+            busy && h("div", { className: "sh-sub sh-ways-busy" }, t("wayStarting")),
             card.ways?.some((way) => way.id === "chat") &&
               h("div", { className: "sh-sub sh-ways-note" }, t("waysChatNote")),
           ),

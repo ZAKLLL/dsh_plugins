@@ -132,6 +132,19 @@ function buildDsh(file, stats, buffer) {
 
 /** Claude's first human message can carry a platform wrapper; keep the question. */
 
+/**
+ * A feature probe, not a version guess: `@deepseek-ai/dsh`'s CLI dispatches
+ * through `import.meta.main`, so on a Node without it the process does nothing
+ * at all — **exit 0, no output**, which from here is indistinguishable from an
+ * agent that hung. Asking the runtime itself is exact and stays right if the
+ * feature is ever backported.
+ */
+const NODE_PROBE = 'node --input-type=module -e "process.exit(import.meta.main === true ? 0 : 1)" 2>/dev/null';
+
+/** What to say instead of exiting silently. Measured: homebrew node@22.16.0. */
+const NEEDS_NEW_NODE =
+  '{ printf "dsh acp needs a Node with import.meta.main (>=24.2, or >=22.19 if backported): found %s\\n" "$(node -v 2>/dev/null || echo no-node)" >&2; exit 127; }';
+
 export default defineAdapter({
   id: "dsh",
   sessionFile: (card) => ({ path: dirname(card.file), kind: "directory", label: handoffName(card) }),
@@ -157,8 +170,18 @@ export default defineAdapter({
    * DSH window is still the better client; the app says as much about this
    * profile ("automation-only … omits interactive UI features"), and it is why
    * the chat way is offered but the window is not taken away.
+   *
+   * `coldStartMs` is measured, not guessed: on a machine that has never had DSH,
+   * `npx` took 4m39s to fetch it before the server could even print its first
+   * frame (and then it installs its own profile with pnpm). The other four
+   * declarations are thin wrappers and are up in seconds, so this clock is per
+   * declaration rather than a bigger number for everyone.
    */
-  acp: { command: "npx", args: ["-y", "--package=@deepseek-ai/dsh@0.2.0-rc.2", "dsh", "acp"] },
+  acp: {
+    command: "sh",
+    args: ["-c", `${NODE_PROBE} || ${NEEDS_NEW_NODE}; exec npx -y --package=@deepseek-ai/dsh@0.2.0-rc.2 dsh acp`],
+    coldStartMs: 10 * 60 * 1000,
+  },
   root: () => join(dshHome(), "sessions"),
   // DSH keeps its provider keys here, so the body is marked sensitive: the panel
   // asks before putting a credential on screen.

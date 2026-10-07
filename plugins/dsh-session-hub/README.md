@@ -66,7 +66,7 @@ DSH 的聊天框                                            ← GUI
 
 | 模块 | 做什么 | 怎么测 |
 | --- | --- | --- |
-| `acp.js` | 协议本身：起进程、JSON-RPC、v1 方法名与请求体 | 假 ACP server（`test/fake-acp.mjs`），`test/acp.mjs` 20 条 |
+| `acp.js` | 协议本身：起进程、JSON-RPC、v1 方法名与请求体 | 假 ACP server（`test/fake-acp.mjs`），`test/acp.mjs` 29 条 |
 | `view.js` | **把 `session/update` 折成 DSH 会话事件** | 记录器 session（鸭子类型的 `append`），39 条 |
 
 `view.js` **是纯的、不 import DSH**：宿主传真的 `Session`，测试传记录器。所以「映射」这一层——真正可能出错的那层——**不需要 DSH 在跑就能测**。
@@ -169,16 +169,29 @@ SessionNotification  sessionId* · update*
 五家里原来只有 DSH **没有** ACP 声明，理由是「DSH agent 就是这个进程，另起一个进程接不到它」——这话仍然对，但**远端**的处境不一样：那边没有 DSH 窗口可以交回去，只读存储是这个面板唯一能做的事，所以「另起一个 DSH 去续那条会话」是**唯一**能真正干活的路。现在声明成：
 
 ```js
-acp: { command: "npx", args: ["-y", "--package=@deepseek-ai/dsh@0.2.0-rc.2", "dsh", "acp"] }
+acp: {
+  command: "sh",
+  args: ["-c", "<探测 import.meta.main> || <报错退出 127>; exec npx -y --package=@deepseek-ai/dsh@0.2.0-rc.2 dsh acp"],
+  coldStartMs: 10 * 60 * 1000,
+}
 ```
 
-三点必须是清楚的：
+六点必须是清楚的：
 
 - **它是 DSH 的 `acp` profile**（`@deepseek-ai/dsh-acp-app` + `dsh-base`），官方文档自称 *automation-only*，并且「省略交互式 UI」——`stdout` 整条留给 ACP。版本**钉死**，因为它续写的是那个版本的存储格式。
 - **它是第二个 DSH 进程，不是活着的那条 agent**。它按 session id 从存储续（`session/load(<原生 id>)`），拿到的是**记录**，不是正在跑的那一轮；而且**不重放 transcript**（官方限制里写明），所以视图刚开始是空的，说一句话它才开口。本机仍然优先用 DSH 窗口。
-- **第一次点会慢**：`npx` 要下载 DSH 本身，`dsh acp` 还要用 pnpm 在那个 `~/.dsh/profiles/acp` 里装 profile。所以 `initialize` 有自己的时钟（`initializeTimeoutMs`，默认 180 s），握手之后的请求仍是严格的 30 s——**冷启动不是卡住**，两者不能用同一个 deadline 判。
+- **它只认 `session/resume`，不认 `session/load`**：实测它的 `initialize` 回的是 `sessionCapabilities: {close, list, resume}`，`session/load` 直接 `Method not found`。所以「怎么续一条已有会话」是**能力问题**，不是偏好：`loadSession: true` 才用 `load`，只有 `sessionCapabilities.resume` 就用 `resume`，两者都没有就**明说做不到**（而不是偷偷新开一条）。`resume` 的应答里**没有 transcript**，视图因此一开始是空的。
+- **同一个会话不能有两个写者**。那台机器上的 DSH 正开着这条会话时，`resume` 会回 `Internal error — session "…" is already owned by an active write handle`（实测：envy13 上跑着 `dsh web`，它手里的会话全都被这样挡回来）。这是对的，也是必须让人看见的——所以 JSON-RPC 错误里的 `data.details` 现在会拼进面板显示的那句话里，否则只有一句没法下手的 `Internal error`。
+- **它要有自己能看见的模型凭据**。凭据查找顺序是「启动环境 → 存储文件 → 项目 `.env` → `$DSH_HOME/.env`」（`dsh-credentials-local` 的文档），而远端启动走的是 `exec "$SHELL" -lc`——**login 但非交互**，所以 `.zshrc` 里 export 的 key 它看不到（要放 `.zshenv`/`.zprofile`）。实测 envy13 上 `~/.dsh/.credentials.yaml` 里只有 `client-connection/browser-session` 与 `SELFBMC_API_KEY`，没有 `DEEPSEEK_API_KEY`，于是那一轮回了 `no API key for provider route "deepseek-official"`。
+- **第一次点会慢，而且是分钟级**：`npx` 要先把 DSH 拉下来（**实测 4m39s**，冷 npm cache），`dsh acp` 还要用 pnpm 在 `~/.dsh/profiles/acp` 里装 profile。装好之后同一台机器上握手到 `session/resume` 只要 **2.7 s**（envy13 实测）。所以 `initialize` 有自己的时钟，握手之后的请求仍是严格的 30 s——**冷启动不是卡住**，两者不能用同一个 deadline 判。这个时钟是**声明自己的**（`acp.coldStartMs`）：其它四家是薄壳、几秒就位，默认 180 s；DSH 声明 10 分钟。等待期间打开方式面板上有一行「正在启动 agent……那台机器上第一次跑可能要几分钟」，否则几秒钟后它就只是一个禁用按钮，看着像坏了。
 
-顺带把「起不来」的原因也带回来了：进程退出时，请求的报错会附上远侧 **stderr 的第一行**（`the agent exited (127 — zsh: command not found: dsh) during initialize`）。原先只有 `exited (127)`，人拿着它没法做事。
+- **DSH 的 CLI 需要 `import.meta.main`，而它在旧 Node 上是「静默消失」**：`dsh` 的入口是 `if (import.meta.main) await runCli()`，Node 22.16 里这个值是 `undefined` → **退出码 0、一个字都不打印**。从这一侧看，它和「agent 卡住了」完全一样。所以声明外面套了一层**特性探测**（不是猜版本号：直接问运行时），探测不过就用 `exit 127` 报出实际版本——本机 homebrew 的 `node@22.16.0` 就是这样被挡住的，envy13 的 `v25.6.1` 直接过。DSH 桌面版自己带的是 Node 24.18.1（Electron 的 `ELECTRON_RUN_AS_NODE`），所以**应用里**的 DSH 从来不受影响。
+
+顺带把「起不来」的原因也带回来了：进程退出时，请求的报错会附上远侧 **stderr 的第一行**（`the agent exited (127 — dsh acp needs a Node with import.meta.main …: found v22.16.0) during initialize`）。原先只有 `exited (127)`，人拿着它没法做事。
+
+### 一个被真机抓出来的协议 bug：`initialize` 从来没发过
+
+`openAcpChat` 里原来直接 `session/load` 或 `session/new`——**握手一次都没发过**。它一直没暴露，是因为假 server 和「支持 `session/load` 的适配器」都容忍这件事；直到 DSH 自己那台服务器接上来，才同时暴露两件事：**能力要先握手才知道**（它只声明 `resume`），而握手正是协议要求的第一件事。现在 `acp.js` 里是 `ensureInitialized()`：发一次、记住答案、并把 `agentCapabilities` 留在 `acp.capabilities` 上；失败不缓存（重试要重新问，不能永远回同一个拒绝）。`test/fake-acp.mjs --one-initialize` 会在第二次握手时故意报错，所以「多发一次」是测试里会挂的。
 
 ### 权限问在面板上，不问 DSH 的审批服务
 
@@ -1308,7 +1321,7 @@ ctx.inject(["sidebarRightTabs"], (scoped) => {
 ## 测试
 
 ```sh
-node test/acp.mjs      # ACP 内核：握手、流式顺序、权限往返、冷启动不算卡住、报错带回 stderr
+node test/acp.mjs      # ACP 内核：握手只发一次、流式顺序、权限往返、冷启动不算卡住、报错带回 stderr
 node test/ssh.mjs      # 远端启动器拼出来的那串词（真交给 /bin/sh 跑一遍）
 node test/chat-remote.mjs  # 假 ssh 把远端搬到本机：ACP 真的从远端起来，权限问题回到面板
 node test/chat-op.mjs  # chat op 的全部状态机：开/说/停、权限队列与越权拒绝
