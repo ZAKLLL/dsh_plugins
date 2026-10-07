@@ -130,7 +130,7 @@ const start = (options = {}) =>
   // Measured against a real server: `session/load` on an agent that wants
   // authentication returned neither a result nor an error. Without a deadline
   // the caller waits forever, and a person sees a frozen panel.
-  const acp = start({ timeoutMs: 600 });
+  const acp = start({ timeoutMs: 600, promptTimeoutMs: 600 });
   await acp.initialize();
   let rejected = null;
   try {
@@ -143,6 +143,28 @@ const start = (options = {}) =>
   console.log("  deadline: an unanswered request rejects instead of hanging");
   acp.stop();
   await new Promise((resolve) => setTimeout(resolve, 120));
+}
+
+/* ---- a turn outlives the handshake deadline ------------------------- */
+{
+  // A turn is not a handshake: the agent may work for minutes, and part of that
+  // is waiting for the person — a permission prompt is answered by hand, and the
+  // panel gives them five minutes to do it. Judging a prompt by the handshake
+  // deadline is how a conversation dies while somebody is still reading the
+  // question, so the two clocks are separate and pinned here.
+  const acp = start({ timeoutMs: 150 });
+  await acp.initialize();
+  let rejected = null;
+  const turn = acp.prompt("new-1", "no-answer").catch((error) => {
+    rejected = error;
+    return null;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  check(rejected === null, `a prompt must outlive the handshake deadline, got ${rejected?.message}`);
+  console.log("  deadline: a prompt is not judged by the handshake's clock");
+  acp.stop();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await turn;
 }
 
 /* ---- a dead agent must not hang its caller -------------------------- */

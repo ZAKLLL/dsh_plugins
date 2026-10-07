@@ -97,6 +97,15 @@ export function connectAcp(options) {
     // never replied — no result, no error. Waiting on that is what a person sees
     // as a frozen panel.
     timeoutMs = 30000,
+    // A *turn*, though, is not a handshake. The agent may work for minutes, and
+    // it spends part of that time waiting for the person: a permission prompt is
+    // answered here, by hand. Judging that against the handshake deadline is how
+    // a conversation dies while somebody is still reading the question — found by
+    // watching the permission panel, whose five-minute wait outlives the 30s the
+    // handshake allows. So a prompt gets its own, deliberately generous, deadline,
+    // and its other exits (the agent exits, or the person stops) are what ends it
+    // early.
+    promptTimeoutMs = 30 * 60 * 1000,
   } = options;
 
   const child = spawnChild({ command, args, cwd, env });
@@ -115,7 +124,7 @@ export function connectAcp(options) {
     }
   };
 
-  const request = (method, params) =>
+  const request = (method, params, deadlineMs = timeoutMs) =>
     new Promise((resolve, reject) => {
       // A request against a session that is already over must fail now: writing
       // into a dead pipe and waiting for a reply nobody will send is the hang
@@ -129,8 +138,8 @@ export function connectAcp(options) {
         // Drop it rather than leave it pending: a late result must not resolve a
         // request the caller has already given up on.
         pending.delete(id);
-        reject(new Error(`${method} did not answer within ${timeoutMs}ms`));
-      }, timeoutMs);
+        reject(new Error(`${method} did not answer within ${deadlineMs}ms`));
+      }, deadlineMs);
       timer.unref?.();
       pending.set(id, {
         method,
@@ -281,9 +290,13 @@ export function connectAcp(options) {
     listSessions() {
       return request(AGENT_METHOD.list, {});
     },
-    /** Send one turn. Resolves when the agent has finished answering it. */
+    /**
+     * Send one turn. Resolves when the agent has finished answering it — which
+     * may be long after the handshake deadline, and may include time spent
+     * waiting for the person to answer a permission prompt.
+     */
     prompt(sessionId, text) {
-      return request(AGENT_METHOD.prompt, { sessionId, prompt: [{ type: "text", text }] });
+      return request(AGENT_METHOD.prompt, { sessionId, prompt: [{ type: "text", text }] }, promptTimeoutMs);
     },
     /** A notification, not a request: cancelling does not answer the prompt. */
     cancel(sessionId) {

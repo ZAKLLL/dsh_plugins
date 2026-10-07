@@ -65,7 +65,7 @@ DSH 的聊天框                                            ← GUI
 
 | 模块 | 做什么 | 怎么测 |
 | --- | --- | --- |
-| `acp.js` | 协议本身：起进程、JSON-RPC、v1 方法名与请求体 | 假 ACP server（`test/fake-acp.mjs`），17 条 |
+| `acp.js` | 协议本身：起进程、JSON-RPC、v1 方法名与请求体 | 假 ACP server（`test/fake-acp.mjs`），`test/acp.mjs` 20 条 |
 | `view.js` | **把 `session/update` 折成 DSH 会话事件** | 记录器 session（鸭子类型的 `append`），39 条 |
 
 `view.js` **是纯的、不 import DSH**：宿主传真的 `Session`，测试传记录器。所以「映射」这一层——真正可能出错的那层——**不需要 DSH 在跑就能测**。
@@ -82,7 +82,7 @@ DSH 的聊天框                                            ← GUI
 
 **未知的 update 类型被忽略而不是抛错**：协议会增长，一条新通知不该把聊天框带走。
 
-## 第三种传输：ACP（进行中）
+## 第三种传输：ACP
 
 前两种传输是**读它的存储**（`store.js`）和**交给它自己的工具打开**（`openPlan`）。第三种是**自己去驱动它**——ACP，Agent Client Protocol。`acp.js` 是这一层的内核。
 
@@ -120,6 +120,8 @@ DSH 的聊天框                                            ← GUI
 
 **第 4 条直接改变了内核**：请求如果不设期限，遇到「不回应」的 agent 就**永远挂着**——而那正是人看到的「卡住」。所以 `acp.js` 每个请求都有 deadline，并且测试里有一条「永不回答的请求必须 reject」。
 
+**但一次 turn 不是一次握手**：agent 真干活要几分钟，其中一部分时间是在**等人**——权限请求是人在面板上答的。用握手那个 30 秒去卡 prompt，就是「人还在读问题，对话先死了」。所以 prompt 有自己的期限（30 分钟），两条时钟分开，各有一条断言钉住（这个 bug 是权限面板自己做出来才暴露的：它允许人想 5 分钟，比握手期限长）。
+
 **第 6 条证明了 `view.js` 里那个决定**：8 个 chunk 必须合成**一条**消息，否则对话里会是 8 个碎片。
 
 `session/list` 本身也是个发现：**支持它的 agent 能自己列出会话**（带标题与 cwd），这和扫存储是两条路——历史会话只有存储里有，而 agent 自己列出的更权威。目前的选择是**扫存储当索引，ACP 负责驱动**。
@@ -151,7 +153,23 @@ SessionNotification  sessionId* · update*
 
 **② 不认识的 agent→client 请求必须**回一个错误。JSON-RPC 请求没有回复，agent 会**永远等下去**，而人看到的是「卡住了」。
 
-`spawnChild` 与 `askPermission` 都是**注入的**，不 import 全局：宿主拥有「起进程」（`subprocess`）与「问人」（`approval`），而测试可以给假的——**不联网、不起真 agent**（`test/fake-acp.mjs` + `test/acp.mjs`，17 条断言）。
+`spawnChild` 与 `askPermission` 都是**注入的**，不 import 全局：内核不知道 agent 起在哪台机器上，也不知道问题问到哪个界面上。测试因此可以给假的——**不联网、不起真 agent、不起 ssh**。
+
+### agent 起在会话那一侧：远端就是一条 ssh 管道
+
+一条会话的 workspace、它的登录、它自己的记录都在**那台机器上**，所以驱动它的 ACP server 也必须在那边起，否则 agent 会在这个工作区不存在的地方干活。本机 → 本地 spawn；远端 → `ssh -T <alias> 'exec "$SHELL" -lc "cd <cwd> && exec <server>"'`（`ssh.js` 的 `sshAcpSpawner`，`-T` 明确不要 tty，`BatchMode=yes` 绝不弹密码，复用同一条 ControlMaster 多路复用）。
+
+**只过 stdio**：本地不设 `cwd`（远端路径在本机不存在），`env` 只是透传。
+
+`test/ssh.mjs` 钉那串词怎么拼（含空格与引号的地狱路径、五个敌意 payload 真的交给 `/bin/sh` 跑一遍验往返）；`test/chat-remote.mjs` 把假 `ssh` 放到 `PATH` 上——远端命令在本机执行——断言**发过去的正是那串词**、server 真的起来了、以及**它问的权限问题回到了这台机器的面板上**。
+
+### 权限问在面板上，不问 DSH 的审批服务
+
+DSH 自己的审批 UI 是**按 agent scope 路由**的：它拿 `ctx.sessions.scopeOf(owner)` 找到那个 DSH agent，再走 waterfall。而 ACP 会话是一条**视图**，背后没有 DSH agent——路由过去只会 fail closed，人根本收不到问题。所以 `session/request_permission` 由本插件自己接到面板上：
+
+- 选项按钮**照着 agent 给的 option kind 生成**（`allow_once` / `allow_always` / `reject_once` / `reject_always`），不自己发明一套菜单；不认识的 kind 回落到 agent 自己的 label
+- 不回答就是**拒绝一次**，5 分钟过期也按拒绝（`PERMISSION_TTL_MS`）
+- 队列在宿主侧、按会话 key 分桶，答别人的问题会被拒（`that decision belongs to another conversation`）
 
 ## 架构：op 也是一个契约
 
@@ -1170,6 +1188,11 @@ ctx.inject(["sidebarRightTabs"], (scoped) => {
 ## 测试
 
 ```sh
+node test/acp.mjs      # ACP 内核：握手、流式顺序、权限往返、两条 deadline
+node test/ssh.mjs      # 远端启动器拼出来的那串词（真交给 /bin/sh 跑一遍）
+node test/chat-remote.mjs  # 假 ssh 把远端搬到本机：ACP 真的从远端起来，权限问题回到面板
+node test/chat-op.mjs  # chat op 的全部状态机：开/说/停、权限队列与越权拒绝
+node test/view.mjs     # session/update 折成 DSH 事件：多 chunk 合一、必需的字段形状
 node test/render.mjs   # 渲染回归：把真实 client.js 在 Node 里渲染一遍（含配置编辑器）
 node test/reload.mjs   # 热重载必须真的换掉宿主实现（两代模块实例共用 globalThis）
 node test/smoke.mjs    # 采集 / 标题 / transcript / 实时状态 / 树的完整性

@@ -88,6 +88,13 @@ lines.on("line", async (line) => {
           { optionId: "reject", name: "Reject", kind: "reject_once" },
         ],
       });
+      // Say back what was decided, in the conversation, so a test can see the
+      // option id that reached the agent rather than only that something did.
+      const outcome = answer?.result?.outcome;
+      update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `decision: ${outcome?.outcome ?? "none"}${outcome?.optionId === undefined ? "" : ` ${outcome.optionId}`}` },
+      });
       reply({ stopReason: "end_turn", answer });
       return;
     }

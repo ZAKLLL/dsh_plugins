@@ -965,7 +965,71 @@ assert.equal(typeof readerModel[0].props.title, "string", "with a tooltip");
   assert.ok(created !== undefined, "opening a chat must create the view session it renders in");
   assert.equal(created.header.agentPreset !== undefined, true, "and record which agent it came from");
 
-  const Bridge = registered.get("conversation.composer.dock#session-hub-bridge");
+  // ---- the permission question, and the only surface that can answer it ---
+  // DSH's own approval UI routes by *agent scope*, and an ACP conversation has no
+  // DSH agent behind it, so the question has to be asked here. What makes this
+  // worth a render test rather than an op test: the buttons must be the options
+  // the agent offered, and the answer must travel back to the agent.
+  //
+  // Rendered *before* the dock below, because the harness keeps component state
+  // per path across renders: the first render of the panel is the one that can be
+  // seeded. Answering clears it again, so the dock section sees no question.
+  {
+    const chatKey = [...openedChatKeys].at(-1);
+
+    const host = (payload) =>
+      route.fetch(
+        new Request("http://127.0.0.1/api/session-hub", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        }),
+      );
+
+    const listPending = async () => (await (await host({ op: "chatPermission", action: "list", key: chatKey })).json()).pending ?? [];
+
+    // The agent blocks on this, so the turn is started and left running.
+    const asked = host({ op: "chat", action: "prompt", key: chatKey, text: "permission" });
+    let pending = await listPending();
+    for (let attempt = 0; attempt < 300 && pending.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      pending = await listPending();
+    }
+    assert.equal(pending.length, 1, "a permission request must reach the panel's queue");
+
+    // The panel reads its question from the Host, so what is seeded is the real
+    // request rather than a fixture that could drift from it.
+    const panel = render(Bridge, { sessionId: created.id, inputActions: null }, new Map([["null", pending[0]]]));
+    const question = hostElements(panel.tree, "sh-acp-perm");
+    assert.equal(question.length, 1, "a pending question must render above the dock");
+    assert.equal(question[0].props.role, "alertdialog", "and be announced as one");
+
+    const actions = hostElements(panel.tree, "sh-acp-perm-actions")[0]?.props?.children ?? [];
+    const options = flatten(actions);
+    const labels = options.map(textOf).join(" ");
+    assert.ok(/allowOnce/.test(labels), `the agent's allow option must be offered, got ${JSON.stringify(labels)}`);
+    assert.ok(/rejectOnce/.test(labels), "and so must its refusal");
+    assert.equal(options.filter((node) => node.type === "button").length, 2, "exactly the two the fake agent offered, not a menu of our own");
+
+    // The detail is the thing being approved. Without it the prompt is a "may I?"
+    // with no noun in it.
+    assert.ok(/run tests/.test(textOf(question[0])), "the question must say what the agent wants to do");
+    assert.ok(question[0].props["aria-label"] !== undefined, "and be labelled for a screen reader");
+
+    const allow = options.find((node) => node.type === "button" && textOf(node) === "allowOnce");
+    assert.ok(allow !== undefined, "the allow button must be reachable by its label");
+    await allow.props.onClick();
+
+    assert.equal((await listPending()).length, 0, "answering must leave the queue empty");
+    assert.equal((await (await asked).json()).ok, true, "and the blocked turn must finish");
+    const said = created.events
+      .filter((event) => event.type === "assistant/message")
+      .map((event) => (event.data.message?.content ?? []).map((block) => block.text ?? "").join(""))
+      .join("");
+    assert.ok(/decision: selected allow/.test(said), `the chosen option must reach the agent, which said ${JSON.stringify(said.slice(-40))}`);
+    console.log("permission: the question renders above the dock, and the answer reaches the agent");
+  }
+
   const dock = render(Bridge, { sessionId: created.id, inputActions: null });
   for (const effect of dock.effects) {
     const cleanup = effect();

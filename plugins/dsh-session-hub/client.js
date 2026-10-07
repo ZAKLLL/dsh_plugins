@@ -115,6 +115,13 @@ window.__ModuleLoader__.load({
       acpPlaceholder: "Ask {label} …",
       acpInputHint: "This conversation is held by the agent itself; typing here sends it a turn",
       acpWhoHint: "Answers come from {label}, which keeps the record",
+      acpWhereHint: "The agent runs on {machine}, over SSH — the workspace and the record stay there",
+      permissionTitle: "{label} is asking to do something",
+      permissionNote: "Only the options this agent offered are shown. Ignoring it refuses it once, and it times out after 5 minutes.",
+      allowOnce: "Allow once",
+      allowAlways: "Always allow",
+      rejectOnce: "Refuse",
+      rejectAlways: "Always refuse",
       acpSend: "Send",
       acpStop: "End",
       openWaysTitle: "Open this session",
@@ -305,6 +312,13 @@ window.__ModuleLoader__.load({
       acpPlaceholder: "对 {label} 说…",
       acpInputHint: "这条对话由原 agent 持有；在这里输入就是给它发一轮",
       acpWhoHint: "回答来自 {label}，记录也保存在它那边",
+      acpWhereHint: "agent 跑在 {machine} 上（走 SSH）——工作区和记录都留在那边",
+      permissionTitle: "{label} 想做一件事，需要你点头",
+      permissionNote: "只列出这个 agent 自己给的选项。不回答就是拒绝一次；5 分钟后自动拒绝。",
+      allowOnce: "允许一次",
+      allowAlways: "总是允许",
+      rejectOnce: "拒绝",
+      rejectAlways: "总是拒绝",
       acpSend: "发送",
       acpStop: "结束",
       openWaysTitle: "打开方式",
@@ -572,6 +586,15 @@ window.__ModuleLoader__.load({
 .sh-ways-note{margin-top:2px;line-height:1.5}
 .sh-acp-dock{align-items:center;gap:6px;flex-wrap:wrap;display:flex;width:100%}
 .sh-acp-dock-who{background:var(--dsw-alias-bg-layer-2);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-secondary);flex:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;padding:1px 6px}
+.sh-acp-dock-where{background:var(--dsw-alias-bg-layer-2);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-tertiary);border:1px dashed var(--dsw-alias-border-l2);flex:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;padding:1px 6px}
+.sh-acp-perm{border:1px solid var(--dsw-alias-state-warn-primary,#c08a2e);background:var(--dsw-alias-bg-layer-2);border-radius:var(--dsw-radius-s,var(--dsw-radius-xs));display:flex;flex-direction:column;gap:6px;margin-bottom:6px;padding:8px 10px;width:100%}
+.sh-acp-perm-head{align-items:center;gap:6px;display:flex;flex-wrap:wrap}
+.sh-acp-perm-title{color:var(--dsw-alias-label-primary);font-size:12px;font-weight:600}
+.sh-acp-perm-kind{background:var(--dsw-alias-bg-layer-1);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-tertiary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;padding:1px 6px}
+.sh-acp-perm-detail{background:var(--dsw-alias-bg-layer-1);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-secondary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;margin:0;max-height:120px;overflow:auto;padding:6px 8px;white-space:pre-wrap;word-break:break-all}
+.sh-acp-perm-actions{gap:6px;display:flex;flex-wrap:wrap}
+.sh-acp-perm-allow{border-color:var(--dsw-alias-state-warn-primary,#c08a2e)}
+.sh-acp-perm-note{color:var(--dsw-alias-label-tertiary);font-size:10.5px;line-height:1.5}
 .sh-acp-dock-input{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border-radius:var(--dsw-radius-xs);outline:none;flex:1 1 200px;min-width:0;padding:5px 8px;font:inherit;font-size:12px}
 .sh-acp-dock-input:focus{border-color:var(--dsw-alias-brand-primary)}
 .sh-acp-dock-error{color:var(--dsw-alias-state-error-primary);flex-basis:100%;font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1770,7 +1793,14 @@ window.__ModuleLoader__.load({
             // Remember it, so the dock above the composer knows there is a live
             // conversation for this session and can send turns into it.
             const next = new Map(chats.get());
-            next.set(opened.sessionId, { key: card.key, agent: card.agent, agentLabel: card.agentLabel });
+            next.set(opened.sessionId, {
+              key: card.key,
+              agent: card.agent,
+              agentLabel: card.agentLabel,
+              // Which machine the agent runs on, so the dock can say so: a
+              // conversation about `/home/zakl` on a Mac is a surprising thing.
+              environment: typeof opened.environment === "string" ? opened.environment : null,
+            });
             chats.set(next);
             const uiWorkspace = faces.uiWorkspace();
             if (uiWorkspace === null) {
@@ -3845,10 +3875,128 @@ window.__ModuleLoader__.load({
         }
       };
 
+      /**
+       * The agent's open question, in the agent's own words.
+       *
+       * Its own component because it is its own concern — and because the states
+       * it holds (the question, the answer in flight, its failure) belong to the
+       * question, not to the composer beside it.
+       *
+       * Polled rather than pushed: the request arrives on the Host from the
+       * agent's own process, and this panel is the only surface that can answer
+       * it — DSH's own approval UI routes by *agent scope*, and an ACP
+       * conversation is a view session with no DSH agent behind it, so routing
+       * one there fails closed without ever asking. Polling runs only while a
+       * conversation is on screen, and a decision that arrives a moment late is a
+       * moment of waiting, not a wrong answer.
+       *
+       * The buttons come from the option **kinds** the agent sent, never from a
+       * menu invented here: an agent that offers only `reject_once` must not be
+       * shown an "allow", and one that offers `allow_always` must have it named
+       * as such. An unknown kind falls back to the agent's own label, because
+       * hiding a decision is worse than naming it oddly.
+       */
+      function AcpPermission({ chatKey, agentLabel }) {
+        const [permission, setPermission] = React.useState(null);
+        const [answering, setAnswering] = React.useState(false);
+        const [failed, setFailed] = React.useState(null);
+
+        React.useEffect(() => {
+          let current = true;
+          const poll = async () => {
+            try {
+              const result = await hub("chatPermission", { action: "list", key: chatKey });
+              if (!current) return;
+              const pending = result.ok === true ? result.pending ?? [] : [];
+              setPermission(pending.length > 0 ? pending[0] : null);
+            } catch {
+              /* A poll that fails is not news: the next one asks again. */
+            }
+          };
+          const timer = setInterval(() => void poll(), 1500);
+          void poll();
+          return () => {
+            current = false;
+            clearInterval(timer);
+          };
+        }, [chatKey]);
+
+        if (permission === null) return null;
+
+        const optionLabel = (option) => {
+          if (option.kind === "allow_once") return t("allowOnce");
+          if (option.kind === "allow_always") return t("allowAlways");
+          if (option.kind === "reject_once") return t("rejectOnce");
+          if (option.kind === "reject_always") return t("rejectAlways");
+          return option.name ?? option.optionId;
+        };
+
+        const answer = async (optionId) => {
+          if (answering) return;
+          setAnswering(true);
+          setFailed(null);
+          try {
+            const result = await hub("chatPermission", { action: "answer", id: permission.id, key: chatKey, optionId });
+            if (result.ok === true) setPermission(null);
+            else setFailed(String(result.error ?? "failed"));
+          } catch (caught) {
+            setFailed(String(caught?.message ?? caught));
+          } finally {
+            setAnswering(false);
+          }
+        };
+
+        const detail =
+          typeof permission.toolCall?.rawInput?.command === "string"
+            ? permission.toolCall.rawInput.command
+            : permission.toolCall?.title ?? "";
+
+        return h(
+          "div",
+          { className: "sh-acp-perm", role: "alertdialog", "aria-label": t("permissionTitle", { label: agentLabel }) },
+          h(
+            "div",
+            { className: "sh-acp-perm-head" },
+            h("span", { className: "sh-acp-perm-title" }, t("permissionTitle", { label: agentLabel })),
+            typeof permission.toolCall?.kind === "string" && permission.toolCall.kind !== ""
+              ? h("span", { className: "sh-acp-perm-kind" }, permission.toolCall.kind)
+              : null,
+          ),
+          detail === "" ? null : h("pre", { className: "sh-acp-perm-detail", title: detail }, detail),
+          h(
+            "div",
+            { className: "sh-acp-perm-actions" },
+            ...(permission.options ?? []).map((option) =>
+              h(
+                "button",
+                {
+                  type: "button",
+                  key: option.optionId,
+                  className: `sh-btn${String(option.kind ?? "").startsWith("allow") ? " sh-acp-perm-allow" : ""}`,
+                  disabled: answering,
+                  title: option.name ?? option.optionId,
+                  onClick: () => void answer(option.optionId),
+                },
+                optionLabel(option),
+              ),
+            ),
+          ),
+          failed === null ? null : h("div", { className: "sh-acp-perm-note sh-acp-dock-error" }, failed),
+          h("div", { className: "sh-acp-perm-note" }, t("permissionNote")),
+        );
+      }
+
       return h(
+        React.Fragment,
+        null,
+        h(AcpPermission, { chatKey: chat.key, agentLabel: chat.agentLabel }),
+        h(
         "div",
         { className: "sh-acp-dock" },
         h("span", { className: "sh-acp-dock-who", title: t("acpWhoHint", { label: chat.agentLabel }) }, chat.agentLabel),
+        chat.environment === null || chat.environment === undefined
+          ? null
+          : h("span", { className: "sh-acp-dock-where", title: t("acpWhereHint", { machine: chat.environment }) }, chat.environment),
         h("input", {
           className: "sh-acp-dock-input",
           value: draft,
@@ -3875,6 +4023,7 @@ window.__ModuleLoader__.load({
           t("acpStop"),
         ),
         error !== null && h("span", { className: "sh-acp-dock-error", title: error }, error),
+        ),
       );
     }
 
