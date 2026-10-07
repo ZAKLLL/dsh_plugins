@@ -384,12 +384,27 @@ assert.deepEqual([...plugin.inject], ["slots", "locale"]);
 const registered = new Map();
 /** Keyed by slot name *and* cell key: the right-Sidebar body and its chip share one key. */
 const slotId = (options) => `${options.name}#${options.key ?? options.id}`;
+/**
+ * Slot declarations arrive after the plugin's own apply: the real framework
+ * declares a slot in a *parent* entry (ui-layout owns `shell.overlay`), so a
+ * `slots.inject` callback waits for that declaration and runs later. Modelling
+ * it here keeps the one call shape that must never happen — registering from
+ * `apply` itself, before the slot exists — an error instead of a silent pass.
+ */
+const declaredSlots = new Set();
+const waitingInjections = [];
 const slots = {
-  inject: (_key, callback) => {
-    callback();
+  inject: (key, callback) => {
+    waitingInjections.push(() => {
+      declaredSlots.add(key);
+      callback();
+    });
     return () => {};
   },
   register: (options, component) => {
+    if (!declaredSlots.has(options.name)) {
+      throw new Error(`slot "${options.name}" is not declared (a parent entry's children table must declare it)`);
+    }
     registered.set(slotId(options), component);
     return () => {};
   },
@@ -452,6 +467,10 @@ function makeContext() {
 }
 
 plugin.apply(makeContext());
+assert.ok(registered.size === 0, "apply() must not register into a slot before the framework declares it");
+
+// The layout declares the plugin's slots, which runs the waiting contributions.
+for (const run of waitingInjections.splice(0)) run();
 
 const expected = [
   "sidebar.footer.action#session-hub",

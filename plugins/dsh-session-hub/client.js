@@ -4278,14 +4278,27 @@ window.__ModuleLoader__.load({
       );
 
       // The machine manager. Reachable while an environment is unreachable, by
-      // design: it is how you get out of one.
-      ctx.slots.inject("shell.overlay", () =>
-        ctx.slots.register({ name: "shell.overlay", id: "session-hub-hosts", order: 25, locale: NS }, HostsDialog),
+      // design: it is how you get out of one. Both dialogs register inside the
+      // one callback: a comma after an arrow body would run the second register
+      // eagerly, before the layout declares `shell.overlay`.
+      ctx.slots.inject("shell.overlay", () => {
+        const disposeHosts = ctx.slots.register(
+          { name: "shell.overlay", id: "session-hub-hosts", order: 25, locale: NS },
+          HostsDialog,
+        );
 
         // Which way to open a session — a dialog rather than a popover, because a
         // list row has nowhere to put one that survives scrolling.
-        ctx.slots.register({ name: "shell.overlay", id: "session-hub-ways", order: 26, locale: NS }, WayDialog),
-      );
+        const disposeWays = ctx.slots.register(
+          { name: "shell.overlay", id: "session-hub-ways", order: 26, locale: NS },
+          WayDialog,
+        );
+
+        return () => {
+          disposeWays();
+          disposeHosts();
+        };
+      });
 
       // The dock bridge that hands the overlay the live composer's actions.
       ctx.slots.inject("conversation.composer.dock", () =>
