@@ -322,10 +322,23 @@ check(localCount > 0, "this machine has sessions to compare against");
 const switched = await call({ op: "environment", action: "set", id: "unreachable" });
 check(switched.body.ok === true, `switching must answer: ${JSON.stringify(switched.body)}`);
 check(switched.body.active.id === "unreachable", "the switch must take effect");
+// The response is built in the same tick that starts the ssh, so this window is
+// not a race: the switch answers before the network can possibly have. In it the
+// machine must read as *being dialled*, not as broken — the panel shows a spinner
+// one line below, and "unreachable" beside a spinner is a claim nobody made.
+check(switched.body.progress.finishedAt === null, "the switch must answer before the network does");
+check(
+  switched.body.active.checking === true,
+  "a machine still being probed must say so, not report a failure it has not seen",
+);
 // The choice lands before the network answers, so the verdict on reachability is
 // the business of the action whose whole purpose is the answer.
 const probedUnreachable = await call({ op: "environment", action: "probe" });
 check(probedUnreachable.body.active.reachable === false, "an unresolvable host must report unreachable");
+check(
+  probedUnreachable.body.active.checking === false,
+  "once the probe has answered there is nothing left to wait for",
+);
 
 // The panel prints what a switch is doing while it waits, so the log must be
 // readable straight away and must name the machine it is reaching for.

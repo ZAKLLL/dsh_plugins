@@ -1967,7 +1967,14 @@ window.__ModuleLoader__.load({
         const active = state.active ?? null;
         const envLabel = (snapshot, id) =>
           (snapshot.environments ?? []).find((entry) => entry.id === id)?.label ?? id;
-        const unreachable = active !== null && active.reachable !== true;
+        // A machine being dialled is not a machine that failed to answer. Without
+        // this the panel claims "unreachable" for the whole probe, with the
+        // progress spinner right beside it saying the opposite.
+        const checking = active !== null && active.checking === true;
+        const unreachable = active !== null && active.reachable !== true && !checking;
+        // Whoever started the probe: the person, or the menu bar going through the
+        // same op. Both are "connecting", and neither is a failure.
+        const connecting = switching ?? (checking ? { id: active.id, steps: [] } : null);
 
         const go = async (id) => {
           if (busy || id === active?.id) return;
@@ -1986,6 +1993,16 @@ window.__ModuleLoader__.load({
               try {
                 const status = await hub("environment", { action: "status" });
                 setSwitching({ id, steps: status?.progress?.steps ?? [] });
+                // The answer rides along with the progress, and the banner is read
+                // from this very snapshot. Keeping only the steps is what left
+                // "unreachable" standing after the machine had already answered.
+                if (status?.active !== undefined) {
+                  environment.set({
+                    ...(environment.get() ?? {}),
+                    active: status.active,
+                    environments: status.environments ?? (environment.get() ?? {}).environments,
+                  });
+                }
                 if (status?.progress !== null && status?.progress?.finishedAt !== null) break;
               } catch {
                 break;
@@ -2000,6 +2017,13 @@ window.__ModuleLoader__.load({
           } finally {
             watching = false;
             await watch;
+            // "The probe is over" is not the same as "the store is readable":
+            // every read was refused while it ran, and the readers on screen are
+            // still showing that refusal. The revision is what makes them ask
+            // again — without it a successful connection leaves a panel full of
+            // failures behind it.
+            revision.set(revision.get() + 1);
+            await loadEnvironment(false).catch(() => {});
             setBusy(false);
             setSwitching(null);
           }
@@ -2037,7 +2061,7 @@ window.__ModuleLoader__.load({
               `⚙ ${t("hostsMode")}`,
             ),
           ),
-          switching !== null &&
+          connecting !== null &&
             h(
               "div",
               { className: "sh-env-progress" },
@@ -2045,12 +2069,12 @@ window.__ModuleLoader__.load({
                 "span",
                 { className: "sh-env-progress-head" },
                 h("span", { className: "sh-env-spinner", "aria-hidden": true }),
-                t("envConnecting", { label: envLabel(state, switching.id) }),
+                t("envConnecting", { label: envLabel(state, connecting.id) }),
               ),
               h(
                 "div",
                 { className: "sh-env-log" },
-                (switching.steps.length === 0 ? [{ level: "info", text: t("envWaiting") }] : switching.steps).map(
+                (connecting.steps.length === 0 ? [{ level: "info", text: t("envWaiting") }] : connecting.steps).map(
                   (step, index) =>
                     h(
                       "div",

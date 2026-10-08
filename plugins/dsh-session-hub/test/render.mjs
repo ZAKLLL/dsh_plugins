@@ -324,6 +324,8 @@ const FAKE_MESSAGES = {
  * back to opening something local — reachable in a test at all.
  */
 let answerAsRemote = false;
+/** Overrides the reported active environment, so one render can be a dial-in. */
+let envActive = null;
 
 const openedChatKeys = new Set();
 
@@ -353,7 +355,7 @@ const stubFetch = async (url, init) => {
     if (payload.op === "environment" && answerAsRemote) {
       return Response.json({
         ok: true,
-        active: { id: "fake", kind: "remote", label: "Fake", alias: "fake", reachable: true, error: null },
+        active: { id: "fake", kind: "remote", label: "Fake", alias: "fake", reachable: true, error: null, ...(envActive ?? {}) },
         environments: [
           { id: "local", kind: "local", label: "本机", alias: null },
           { id: "fake", kind: "remote", label: "Fake", alias: "fake" },
@@ -1419,6 +1421,58 @@ assert.equal(
 );
 answerAsRemote = false;
 console.log("remote: a DSH session is not opened in the local DSH; the Host is asked instead");
+
+/* ------------------------------------------------------------------ *
+ * A machine being dialled is not a machine that failed
+ * ------------------------------------------------------------------ */
+
+// The switch lands before ssh answers, so there is a window where the Host has
+// chosen a machine it cannot yet speak for. Reading that window as "unreachable"
+// is a claim nobody has established — and the spinner right beside it says the
+// opposite. What the panel must show is that it is still connecting.
+envActive = { reachable: false, error: "resolving fake…", checking: true };
+answerAsRemote = true;
+let dialling = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+for (const effect of dialling.effects) {
+  const cleanup = effect();
+  if (typeof cleanup === "function") cleanups.push(cleanup);
+}
+await new Promise((resolve) => setTimeout(resolve, 250));
+dialling = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+assert.equal(
+  hostElements(dialling.tree, "sh-env-progress").length,
+  1,
+  "a probe still in flight must render as connecting",
+);
+assert.equal(
+  hostElements(dialling.tree, "sh-env-warn").length,
+  0,
+  "and must NOT be called unreachable while it is still being dialled",
+);
+assert.ok(
+  /envConnecting/.test(textOf(hostElements(dialling.tree, "sh-env-progress-head")[0])),
+  "the connecting line must name what it is doing",
+);
+
+// The same snapshot once the probe has answered: now it is a verdict, and the
+// banner it belongs in is the red one.
+envActive = { reachable: false, error: "ssh: Could not resolve hostname fake", checking: false };
+let answered = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+for (const effect of answered.effects) {
+  const cleanup = effect();
+  if (typeof cleanup === "function") cleanups.push(cleanup);
+}
+await new Promise((resolve) => setTimeout(resolve, 250));
+answered = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+assert.equal(hostElements(answered.tree, "sh-env-warn").length, 1, "a machine that answered badly is unreachable");
+assert.equal(hostElements(answered.tree, "sh-env-progress").length, 0, "and it is no longer connecting");
+assert.ok(
+  /Could not resolve hostname/.test(textOf(hostElements(answered.tree, "sh-env-warn-detail")[0])),
+  "with ssh's own words, not a paraphrase",
+);
+envActive = null;
+answerAsRemote = false;
+console.log("environment: dialling is not failure, and failure is not dialling");
 
 /* ------------------------------------------------------------------ *
  * A remote session is typed into this window's own terminal

@@ -2156,11 +2156,24 @@ function ensureEnvironment(ctx) {
 function describeEnvironment() {
   const environment = findEnvironment(environmentState.list, environmentState.activeId) ?? LOCAL_ENVIRONMENT;
   const probe = environmentState.probe;
+  // A probe in flight is not a verdict. A switch lands at once and the answer
+  // takes as long as ssh takes, so between "here" and "broken" there is a third
+  // state — and without it the panel calls a machine unreachable while it is
+  // still being dialled. `error` stays set for the whole window on purpose: it is
+  // what keeps a store read from running against a machine that has not answered
+  // yet, which would show this machine's sessions under that machine's name.
+  const progress = environmentState.progress;
+  const checking =
+    environment.kind !== "local" &&
+    progress !== null &&
+    progress.id === environment.id &&
+    progress.finishedAt === null;
   return {
     id: environment.id,
     kind: environment.kind,
     label: environment.label,
     alias: environment.alias ?? null,
+    checking,
     reachable: environment.kind === "local" ? true : probe?.reachable === true && environmentState.error === null,
     error: environmentState.error,
     home: environment.home ?? probe?.home ?? null,
