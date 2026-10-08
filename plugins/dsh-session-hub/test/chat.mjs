@@ -24,15 +24,25 @@ function check(condition, message) {
 }
 
 /** A stand-in for DSH's session store. */
-function fakeSessions() {
+/**
+ * A stand-in for DSH's session store.
+ *
+ * `taken` is the part that matters: DSH's workspace registry remembers ids
+ * across restarts while the store's `session-<n>` counter restarts with the
+ * Host, and DSH's real store refuses an id it already holds. Seeding a taken id
+ * is what makes a collision fail here instead of in someone's window.
+ */
+function fakeSessions(taken = new Set()) {
   const created = [];
   return {
     created,
     create(id, options) {
+      const minted = id ?? `session-${created.length + 1}`;
+      if (taken.has(minted)) throw new Error(`session "${minted}" already exists`);
       const events = [];
       const session = {
-        id: id ?? `session-${created.length + 1}`,
-        header: { id: id ?? `session-${created.length + 1}`, ...(options?.meta ?? {}) },
+        id: minted,
+        header: { id: minted, ...(options?.meta ?? {}) },
         events,
         append(type, data, opts) {
           events.push({ type, data, opts });
@@ -57,6 +67,45 @@ const agentFor = (sessionId, options = {}) =>
     ...options,
   });
 
+/* ---- two conversations are two sessions ------------------------------- */
+{
+  const sessions = fakeSessions();
+  const first = await openAcpChat({
+    sessions,
+    acp: agentFor(),
+    cwd: "/tmp/selftest-workspace",
+    provider: "codex-acp",
+  });
+  const second = await openAcpChat({
+    sessions,
+    acp: agentFor(),
+    cwd: "/tmp/selftest-workspace",
+    provider: "codex-acp",
+  });
+  check(sessions.created.length === 2, "two opens must be two sessions");
+  check(first.session.id !== second.session.id, "and never the same id");
+  // The hazard itself: `session-1` is what the store would have minted, and it is
+  // an id a previous lifetime already handed out.
+  const colliding = fakeSessions(new Set(["session-1"]));
+  const survived = await openAcpChat({
+    sessions: colliding,
+    acp: agentFor(),
+    cwd: "/tmp/selftest-workspace",
+    provider: "codex-acp",
+  });
+  check(
+    survived.session.id !== "session-1",
+    `a conversation must not be born with an id the registry already knows, got ${JSON.stringify(survived.session.id)}`,
+  );
+  survived.stop();
+  // The fake ACP servers are real child processes; Node will not exit while one
+  // is alive, so a test that left them running would hang the suite instead of
+  // failing it.
+  first.stop();
+  second.stop();
+  console.log("  ids: two conversations never share one");
+}
+
 /* ---- continuing an existing conversation ---------------------------- */
 {
   const sessions = fakeSessions();
@@ -72,6 +121,17 @@ const agentFor = (sessionId, options = {}) =>
   });
 
   const made = sessions.created[0];
+  // The id has to be minted here, because DSH's registry remembers ids across
+  // restarts while the store's own counter does not: an explicit id is the only
+  // thing that keeps a new conversation from being born as an old, archived one.
+  check(
+    made.id !== undefined,
+    "the view session's id must be minted by the caller: the store's `session-<n>` counter restarts with the Host, DSH's workspace registry does not, and a repeat id comes back already archived",
+  );
+  check(
+    /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(made.session.id),
+    `a view session needs a unique id, got ${JSON.stringify(made.session.id)}`,
+  );
   check(sessions.created.length === 1, "opening a chat must create exactly one session");
   check(made.options?.meta?.cwd === "/tmp/selftest-workspace", "the session must record its workspace");
   // Without this a row shows an anonymous chat instead of saying which agent it is.

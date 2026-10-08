@@ -16,6 +16,8 @@
  * @module dsh-session-hub/chat
  */
 
+import { randomUUID } from "node:crypto";
+
 import { createAcpView } from "./view.js";
 
 /**
@@ -36,7 +38,16 @@ import { createAcpView } from "./view.js";
 export async function openAcpChat(options) {
   const { sessions, acp, cwd, sessionId, provider = "acp", model, preset, onError } = options;
 
-  const session = sessions.create(undefined, {
+  // The id is minted here rather than left to `sessions.create`, and that is not
+  // a style choice: with no id the store mints `session-<n>` from a counter that
+  // restarts with the Host, while DSH's workspace registry remembers ids *across*
+  // restarts — membership, and which ones were archived. So the first
+  // conversation after a restart came back as `session-1`, an id the registry
+  // already had (in the case that found this, already *archived*), and the window
+  // treated a brand-new view as an archived one: no conversation on screen, and a
+  // composer waiting for a workspace it was never going to be given. DSH's own
+  // session controller mints exactly `session-${randomUUID()}`; this is that.
+  const session = sessions.create(`session-${randomUUID()}`, {
     // The header is the only place provenance can live for a session the Host did
     // not create through its own loop.
     meta: { cwd, ...(preset === undefined ? {} : { agentPreset: preset }) },
