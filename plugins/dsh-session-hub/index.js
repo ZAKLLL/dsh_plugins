@@ -108,33 +108,62 @@ export function setStore(next) {
   clearEnvironmentCaches();
 }
 
-/** Adopt a machine wholesale: its bytes and its commands together. */
+/**
+ * Path-keyed caches, kept **one set per environment**.
+ *
+ * They are keyed by absolute path, which is exactly why a single set cannot be
+ * shared: two machines can have the same path — `/Users/zakl/.claude/...` on two
+ * Macs — and an answer carried across that pair is the "this machine's sessions
+ * shown as that machine's" failure the switcher exists to prevent.
+ *
+ * So each environment owns its set and a switch **swaps** it rather than
+ * discarding it. Discarding was the expensive half of switching: coming back to
+ * a machine re-read every file on it, one ssh round trip per file. Swapping
+ * leaves the re-stamp, which is one batched `stat` sweep for the whole store —
+ * and a file that did not change is then not read again.
+ */
+const environmentCaches = new Map();
+
+/** The caches `id` owns, made on first ask. */
+function cachesFor(id) {
+  let held = environmentCaches.get(id);
+  if (held === undefined) {
+    held = { cards: new Map(), models: new Map(), previews: new Map(), readings: new Map() };
+    environmentCaches.set(id, held);
+  }
+  return held;
+}
+
+/** Point the cache bindings at this environment's set. */
+function adoptEnvironmentCaches(id) {
+  const held = cachesFor(id);
+  cache = held.cards;
+  modelTailCache = held.models;
+  previewCache = held.previews;
+  storeReadings = held.readings;
+}
+
+/** Adopt a machine wholesale: its bytes, its commands, and its caches. */
 export function setHost(next) {
   activeHost = next ?? localHost;
+  adoptEnvironmentCaches(activeHost.id);
   clearEnvironmentCaches();
 }
 
 /**
- * Forget everything derived from the previous environment's bytes.
+ * Drop what belongs to the environment that was just left.
  *
- * Nothing here is keyed by environment, and it does not need to be: the caches
- * are keyed by absolute store path, and two machines do not share one. Clearing
- * is about the *listing*, which is a single global — without this, switching
- * environments would show the previous machine's sessions until the next
- * refresh, which is exactly the "present local data as remote" failure the
- * switcher must not make.
+ * Only the machine-wide things: the process table is per machine, so a stale one
+ * would answer for the machine that was left, and the *listing* is a single
+ * global — without resetting it, switching would show the previous machine's
+ * sessions until the next refresh, which is the misattribution the switcher must
+ * not make. The path-keyed caches are not here: they were swapped, not lost.
  */
 function clearEnvironmentCaches() {
-  // The process table is per machine, so it goes with the rest: a stale one
-  // would answer for the machine that was left.
   scanStats.clear();
   processCache.hostId = null;
   processCache.value = [];
   processCache.at = 0;
-  cache.clear();
-  modelTailCache.clear();
-  previewCache.clear();
-  storeReadings.clear();
   lastCards = [];
 }
 
@@ -648,8 +677,8 @@ async function parseValue(source, file, stats, { full }) {
   return source.build(file, stats, events, truncated);
 }
 
-/** File → parsed value, invalidated by mtime + size. */
-const cache = new Map();
+/** File → parsed value, invalidated by mtime + size. Swapped per environment. */
+let cache = new Map();
 
 /**
  * Stats this scan already fetched, so a later read does not ssh again.
@@ -861,7 +890,7 @@ async function readStoreHead(card, bytes) {
 }
 
 /** file -> { stamp, model }, so a scan only pays for files that changed. */
-const modelTailCache = new Map();
+let modelTailCache = new Map();
 
 /**
  * The model a session last used, taken from the end of its store.
@@ -1390,7 +1419,7 @@ function previewFrom(agent, events) {
   adapterOf(agent)?.readPreview?.(events, state);
   return state;
 }
-const previewCache = new Map();
+let previewCache = new Map();
 
 /** Derive one session's preview from the tail of its own store. */
 /* ------------------------------------------------------------------ *
@@ -1413,7 +1442,7 @@ const STORE_READINGS_MAX = 512;
  * byte offsets are not line boundaries there. Its files are also the small ones,
  * so it is decoded whole and gated on mtime + size.
  */
-const storeReadings = new Map();
+let storeReadings = new Map();
 
 function freshReading() {
   return {

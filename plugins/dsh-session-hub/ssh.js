@@ -53,10 +53,18 @@ const BASE_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "Lo
  * rather than `~/.ssh`: this plugin has no business leaving files in a directory
  * the person curates.
  *
- * `ControlPersist` bounds how long an unused master survives, which is what
- * keeps a stale connection from outliving a network change. It is left to expire
- * rather than torn down explicitly — a live connection is also what makes the
- * next poll cheap, and 60 idle seconds is a fair price for that.
+ * `ControlPersist` bounds how long an unused master survives. It is left to
+ * expire rather than torn down explicitly — a live connection is also what makes
+ * the next poll cheap. Sixty seconds was too short a leash for the one thing
+ * people actually do with the switcher: leave a machine, look at another, come
+ * back. Every return past the minute paid the handshake again. Five minutes
+ * covers that round trip.
+ *
+ * The longer leash needs a heartbeat with it, or a connection that died with a
+ * network change would stay "alive" as a socket and make the next call hang
+ * until the OS noticed. `ServerAliveInterval` makes the master notice within
+ * about 45 seconds and fall back to a fresh connection — which is the behaviour
+ * the short persist was standing in for.
  */
 const MULTIPLEX_OPTIONS = [
   "-o",
@@ -64,7 +72,11 @@ const MULTIPLEX_OPTIONS = [
   "-o",
   "ControlPath=/tmp/dsh-session-hub-%C",
   "-o",
-  "ControlPersist=60",
+  "ControlPersist=300",
+  "-o",
+  "ServerAliveInterval=15",
+  "-o",
+  "ServerAliveCountMax=3",
 ];
 
 /**

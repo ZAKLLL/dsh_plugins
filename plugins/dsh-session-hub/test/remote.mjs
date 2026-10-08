@@ -666,6 +666,96 @@ check(local.body.ok === true, "the local list must work after switching back");
 check(!local.body.sessions.some((card) => card.agent === "claude" && card.file === CLAUDE_FILE), "the remote session must be gone once local is active");
 
 /* ---------------------------------------------------------------- *
+ * 8b. Coming back to a machine is not a second first visit
+ * ---------------------------------------------------------------- */
+
+/**
+ * The switcher's most common trip is machine → machine → back, and the return
+ * used to cost the whole scan again: every file on that machine re-read over
+ * ssh, one round trip per file.
+ *
+ * The caches cannot simply be shared across machines — two Macs can have the
+ * same `/Users/…` paths, and an answer carried across that pair is the
+ * "this machine's sessions shown as that machine's" failure the switcher exists
+ * to prevent — so each environment keeps its own set and a switch swaps it.
+ * What is observable from outside is the ssh traffic: coming back must cost what
+ * a second look costs, not what a first one does.
+ *
+ * The process table is pinned empty for this section. Its per-process directory
+ * lookups are one ssh round trip each, which would swamp the thing being
+ * measured — section 9 is where liveness is asserted.
+ */
+const emptyPs = join(scratch, "no-agents.txt");
+await writeFile(emptyPs, "", "utf8");
+process.env.FAKE_PS_FILE = emptyPs;
+await writeFile(log, "", "utf8");
+process.env.FAKE_SSH_LOG = log;
+const countSsh = async () => ((await readFile(log, "utf8")).match(/^argc=/gm) ?? []).length;
+/**
+ * The calls that scale with how many sessions the machine has: one batched head
+ * read per source, and one tail read per session whose model is not known yet.
+ * The fixed part — a walk per source, a batched stat — is paid either way, so
+ * this is the number that decides whether a switch is seconds or minutes.
+ */
+const countSessionReads = async () => {
+  const text = await readFile(log, "utf8");
+  return (text.match(/arg=sh -c '(for spec|head -c|tail -c)/g) ?? []).length;
+};
+
+await call({ op: "environment", action: "set", id: "fake" });
+await call({ op: "environment", action: "probe" });
+
+await writeFile(log, "", "utf8");
+await call({ op: "list", refresh: true });
+const coldLook = await countSsh();
+const coldReads = await countSessionReads();
+check(coldLook > 0, "the first look must have talked to the machine");
+check(coldReads > 0, "and a first look must read the sessions it finds");
+
+await writeFile(log, "", "utf8");
+await call({ op: "list" });
+const warmLook = await countSsh();
+const warmReads = await countSessionReads();
+check(warmReads === 0, `a second look must not re-read the sessions: ${warmReads}`);
+check(warmLook < coldLook, `a second look must not re-read everything: ${coldLook} → ${warmLook}`);
+
+await call({ op: "environment", action: "set", id: "local" });
+await call({ op: "list" });
+await call({ op: "environment", action: "set", id: "fake" });
+await call({ op: "environment", action: "probe" });
+
+await writeFile(log, "", "utf8");
+const back = await call({ op: "list" });
+const returnLook = await countSsh();
+// One file may be read again through a cache of its own: codex's thread-name
+// index carries a five-second TTL regardless of which machine is active, and a
+// harness round trip can outlast it. It is one round trip and it is not a
+// session read, so it is not what this measures.
+const returnReads = await countSessionReads();
+check(back.body.ok === true, "coming back must list");
+check(
+  returnReads === 0,
+  `coming back to a machine must not re-read its sessions: ${returnReads} reads (cold look read ${coldReads})`,
+);
+check(returnLook < coldLook, `coming back must cost less than a first visit: cold ${coldLook}, back ${returnLook}`);
+console.log(
+  `  return: cold look ${coldLook} ssh calls, warm ${warmLook} (${warmReads} session reads), coming back ${returnLook} (${returnReads} session reads)`,
+);
+
+// The trap that makes one shared cache wrong: what was cached for the other
+// machine must be unreachable from here. The fake remote's home is a real
+// directory on this machine, so a path-keyed cache that survived the switch
+// would answer for the local list too.
+await call({ op: "environment", action: "set", id: "local" });
+const afterReturn = await call({ op: "list" });
+check(
+  !afterReturn.body.sessions.some((card) => String(card.file).startsWith(remoteHome)),
+  "a remote card must not survive in the local list",
+);
+delete process.env.FAKE_SSH_LOG;
+delete process.env.FAKE_PS_FILE;
+
+/* ---------------------------------------------------------------- *
  * 9. Liveness over there, and what it means for deleting
  * ---------------------------------------------------------------- */
 
