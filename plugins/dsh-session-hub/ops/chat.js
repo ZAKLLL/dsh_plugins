@@ -365,6 +365,13 @@ export const chatOps = [
         chats.delete(key);
       }
 
+      /** A failure that is about this conversation, and must not be fatal. */
+      const reportChatProblem = (key, error) => {
+        console.warn(
+          `session-hub: could not render an ACP update for ${key}: ${String(error?.message ?? error)}`,
+        );
+      };
+
       const target = acpTarget(host);
       const cwd = card.cwd ?? host.home();
       const acp = connectAcp({
@@ -382,6 +389,11 @@ export const chatOps = [
         // Nothing else can answer it: DSH's approval service routes by agent
         // scope, and this conversation has no DSH agent behind it.
         askPermission: askPermissionFor(key),
+        // Reading the agent runs inside socket handlers, where a throw is an
+        // uncaught exception and DSH treats that as fatal — one malformed
+        // notification killed the whole Host once. So a failure there is logged
+        // against this conversation and the conversation carries on.
+        onError: (error) => reportChatProblem(key, error),
       });
       const chat = await openAcpChat({
         sessions,
@@ -391,6 +403,7 @@ export const chatOps = [
         provider: card.agent,
         model: card.model ?? undefined,
         preset: card.agent,
+        onError: (error) => reportChatProblem(key, error),
       });
 
       const sessionId = chat.session?.id ?? null;

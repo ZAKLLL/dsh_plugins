@@ -163,6 +163,7 @@ export function createAcpView(options) {
         const name = update.title ?? update.toolCall?.title ?? update.kind ?? "tool";
         toolNames.set(callId, name);
         if (update.status === "completed" || update.status === "failed") {
+          const failed = update.status === "failed";
           session.append(
             "tool/result",
             {
@@ -174,8 +175,15 @@ export function createAcpView(options) {
                 content: blocksOf(update.content),
                 source: { kind: "tool", callId },
                 toolCallId: callId,
+                // DSH's session store refuses a `tool/result` that carries an
+                // `error` unless the message says it is one, and it refuses it by
+                // *throwing*. This runs inside a socket data handler, where a
+                // throw is an uncaught exception — and an uncaught exception in
+                // the Host is fatal. A tool that fails is exactly what happens on
+                // a bad day, so these two fields have to travel together.
+                ...(failed ? { isError: true } : {}),
               },
-              ...(update.status === "failed" ? { error: { name, code: "acp_tool_failed" } } : {}),
+              ...(failed ? { error: { name, code: "acp_tool_failed" } } : {}),
             },
             { surfaceOp: "append" },
           );

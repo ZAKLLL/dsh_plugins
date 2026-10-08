@@ -43,7 +43,18 @@ export async function openAcpChat(options) {
   });
 
   const view = createAcpView({ session, provider, ...(model === undefined ? {} : { model }) });
-  const stopUpdates = acp.onUpdate((params) => view.update(params));
+  // Rendering one notification must not be able to end the process. `acp.js`
+  // guards this too, as a last resort; catching here as well is what makes the
+  // failure *this conversation's* failure, with a name attached, instead of an
+  // anonymous line on the Host's stderr.
+  const stopUpdates = acp.onUpdate((params) => {
+    try {
+      view.update(params);
+    } catch (error) {
+      if (typeof onError === "function") onError(error);
+      else console.warn(`session-hub: could not render an ACP update: ${String(error?.message ?? error)}`);
+    }
+  });
 
   let acpSessionId = null;
   let stopped = false;

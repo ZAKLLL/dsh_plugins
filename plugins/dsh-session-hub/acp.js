@@ -83,6 +83,11 @@ function defaultSpawn({ command, args, cwd, env }) {
  *   `session/request_permission`. Without one every request is **cancelled** —
  *   never silently allowed, because a permission prompt is a person's decision
  *   and a client that guesses has removed the only thing standing there.
+ * @param {(error: Error) => void} [options.onError] Where a failure *while
+ *   reading the agent* is reported. Every one of those call sites is a socket
+ *   handler, where an exception is an uncaught one and DSH treats that as fatal,
+ *   so nothing there is ever allowed to throw; without this they go to
+ *   `console.warn`.
  */
 export function connectAcp(options) {
   const {
@@ -121,6 +126,18 @@ export function connectAcp(options) {
   let nextId = 1;
   let buffer = "";
   let closed = false;
+
+  /**
+   * Report something that went wrong *while reading the agent*, never by throwing.
+   *
+   * Every call site is inside a socket handler, where a throw is fatal to the
+   * whole Host rather than to one conversation.
+   */
+  const noteFailure = (error) => {
+    const reason = String(error?.stack ?? error?.message ?? error);
+    if (typeof options.onError === "function") options.onError(error);
+    else console.warn(`session-hub: ACP reader failed: ${reason}`);
+  };
 
   const write = (message) => {
     if (closed) return;
@@ -226,11 +243,27 @@ export function connectAcp(options) {
     if (message.method !== undefined) {
       if (message.id === undefined) {
         if (message.method === CLIENT_METHOD.update) {
-          for (const listener of listeners.update) listener(message.params);
+          for (const listener of listeners.update) {
+            try {
+              listener(message.params);
+            } catch (error) {
+              // This is the last line of defence, and it is load-bearing.
+              //
+              // `handleLine` runs inside a socket `data` handler, so anything that
+              // throws here is an *uncaught* exception — and DSH treats one of
+              // those as fatal, taking every other conversation down with it. A
+              // view that refused one malformed notification did exactly that
+              // once. An agent must not be able to kill the Host by sending a
+              // notification we render badly; it gets reported instead.
+              noteFailure(error);
+            }
+          }
         }
         return;
       }
-      void onAgentRequest(message);
+      Promise.resolve()
+        .then(() => onAgentRequest(message))
+        .catch(noteFailure);
       return;
     }
     if (message.id !== undefined) settle(message.id, message);
@@ -256,7 +289,15 @@ export function connectAcp(options) {
   child.stderr?.on("data", (chunk) => {
     const text = String(chunk);
     if (stderrHead.length < 400) stderrHead += text;
-    for (const listener of listeners.stderr) listener(text);
+    // Same rule as the update listeners: this timeline is a socket handler, and
+    // an agent printing something we render badly must not be fatal.
+    for (const listener of listeners.stderr) {
+      try {
+        listener(text);
+      } catch (error) {
+        noteFailure(error);
+      }
+    }
   });
 
   /** `agentCapabilities` from the handshake, once there has been one. */
@@ -270,7 +311,13 @@ export function connectAcp(options) {
     // hang the caller on an agent that is no longer there.
     for (const [, entry] of pending) entry.reject(new Error(`the agent exited (${why}) during ${entry.method}`));
     pending.clear();
-    for (const listener of listeners.exit) listener({ code, signal });
+    for (const listener of listeners.exit) {
+      try {
+        listener({ code, signal });
+      } catch (error) {
+        noteFailure(error);
+      }
+    }
   };
   child.on("exit", onExit);
   child.on("error", (error) => onExit(null, error.message));

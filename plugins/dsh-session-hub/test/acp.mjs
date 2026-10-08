@@ -254,6 +254,38 @@ const start = (options = {}) =>
   console.log("  stderr: a failed launch carries its own reason back");
 }
 
+/* ---- a listener that throws cannot kill the Host -------------------- */
+{
+  // This is the shape of a real crash, not a hypothetical one: a view threw
+  // while rendering a `tool/result`, the exception came out of the socket `data`
+  // handler, and DSH treated the uncaught exception as fatal — the whole app
+  // exited, every other conversation with it. An agent must not be able to do
+  // that by sending a notification we render badly.
+  const failures = [];
+  const acp = start({ onError: (error) => failures.push(error) });
+  await acp.initialize();
+
+  const seen = [];
+  acp.onUpdate(() => {
+    throw new Error("a view refused this notification");
+  });
+  acp.onUpdate((params) => seen.push(params));
+
+  // Resolving this at all is the assertion: if the throw escaped, it would come
+  // out of the socket handler as an uncaught exception and end this process.
+  await acp.prompt("new-1", "hello");
+  check(seen.length >= 2, `a throwing listener must not stop the others from seeing the update: ${seen.length}`);
+  check(failures.length >= 1, "and the failure must be reported rather than swallowed");
+  check(
+    /a view refused this notification/.test(String(failures[0]?.message)),
+    `with the listener's own reason: ${failures[0]?.message}`,
+  );
+  check(!acp.child.killed, "and the conversation must stay alive");
+  console.log("  listener: a throw is reported, not fatal");
+  acp.stop();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+}
+
 console.log("");
 if (problems.length > 0) {
   console.error(`acp test: ${problems.length} problem(s) out of ${checks}\n`);

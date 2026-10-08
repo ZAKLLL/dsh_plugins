@@ -16,11 +16,41 @@ function check(condition, message) {
   if (!condition) problems.push(message);
 }
 
+/**
+ * The rules DSH's session store enforces by *throwing* — the ones this view can
+ * actually violate today.
+ *
+ * A recorder that accepts anything cannot pin a shape, and this file used to be
+ * one: its docstring promised to pin "the field shapes DSH requires" while the
+ * `append` below wrote down whatever it was given. That is how a `tool/result`
+ * carrying an `error` without `message.isError` reached production, threw out of
+ * a socket handler, and took the whole Host down — an uncaught exception in DSH
+ * is fatal. Each rule here is a line from
+ * `@deepseek-ai/dsh-session/lib/index.js` (`validateSessionEventData`), with the
+ * message the store itself would have printed.
+ */
+function validateEvent(type, data) {
+  if (type === "tool/result") {
+    if (data?.error === undefined) return;
+    if (data?.message?.isError !== true) {
+      throw new Error(`session event "tool/result" error requires message.isError === true`);
+    }
+  }
+}
+
 function recorder() {
   const events = [];
   return {
     events,
     append(type, data, opts) {
+      try {
+        validateEvent(type, data);
+      } catch (error) {
+        // Recorded, not thrown: the point is to report every violation in one
+        // run rather than abort the file at the first one. In the Host this same
+        // refusal is an exception out of a socket handler, which is fatal.
+        problems.push(`the view emitted an event DSH's store refuses: ${error.message}`);
+      }
       events.push({ type, data, opts });
       return { type, data };
     },
@@ -136,7 +166,16 @@ const SURFACE = new Set(["user/message", "assistant/message", "tool/result"]);
   view.update({ update: { sessionUpdate: "tool_call", toolCallId: "call-9", title: "build", status: "in_progress" } });
   view.update({ update: { sessionUpdate: "tool_call_update", toolCallId: "call-9", status: "failed", content: { type: "text", text: "boom" } } });
   const result = session.ofType("tool/result")[0];
-  check(result.data.message.isError === true || result.data.error !== undefined, "a failed tool must be marked as failed");
+  // Both fields, and not as an either/or: this assertion used to read
+  // `isError === true || error !== undefined`, and the second half of that
+  // disjunction is exactly the document DSH refuses. An `||` here accepted the
+  // one combination that is fatal.
+  check(result.data.error !== undefined, "a failed tool must carry the error");
+  check(
+    result.data.message.isError === true,
+    "and the message must say it is one — the store throws without it, and a throw in the Host is fatal",
+  );
+  check(session.ofType("tool/call").length === 1, "with its call still in the log, so the pair stays joinable");
   console.log("  tool: a failure is marked, not shown as success");
 }
 

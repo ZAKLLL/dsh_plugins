@@ -66,8 +66,8 @@ DSH 的聊天框                                            ← GUI
 
 | 模块 | 做什么 | 怎么测 |
 | --- | --- | --- |
-| `acp.js` | 协议本身：起进程、JSON-RPC、v1 方法名与请求体 | 假 ACP server（`test/fake-acp.mjs`），`test/acp.mjs` 29 条 |
-| `view.js` | **把 `session/update` 折成 DSH 会话事件** | 记录器 session（鸭子类型的 `append`），39 条 |
+| `acp.js` | 协议本身：起进程、JSON-RPC、v1 方法名与请求体 | 假 ACP server（`test/fake-acp.mjs`），`test/acp.mjs` 33 条 |
+| `view.js` | **把 `session/update` 折成 DSH 会话事件** | 记录器 session（鸭子类型的 `append`，但按 DSH 的规矩拒绝），41 条 |
 
 `view.js` **是纯的、不 import DSH**：宿主传真的 `Session`，测试传记录器。所以「映射」这一层——真正可能出错的那层——**不需要 DSH 在跑就能测**。
 
@@ -76,6 +76,18 @@ DSH 的聊天框                                            ← GUI
 - **多个 chunk → 一条消息**。每个 chunk 一条消息会把对话塞满碎片。
 - **`surfaceOp: "append"`**。少了它事件在日志里、**在对话里看不见**。
 - **每条消息都有 `id` / `content` / `source`**——DSH 的 `MessageBase` 要求，而且**不会替外部生产者生成**。
+
+**第四条是用一次全进程崩溃换来的：`tool/result` 带 `error` 时，消息必须同时有 `message.isError === true`。** 少了它 `Session.append` **直接抛**（`validateSessionEventData`），而那个 throw 是从 socket 的 `data` 处理函数里冒出来的——在 Node 里那是**未捕获异常**，DSH 把它当致命错误：整个 Host 退出，别的对话一起陪葬。触发它只需要一次工具调用失败（真机上是 Claude Code 的一次 `./jvs.sh status` 审批被拒）。
+
+所以这一段现在有三层，每层都不假设上一层做对了：
+
+| 层 | 做什么 |
+| --- | --- |
+| `view.js` | 两个字段一起发：`failed` 一次判断，`isError` 和 `error` 同进同出 |
+| `chat.js` | 把 `view.update` 包在 try 里——渲染失败算**这条对话**的失败，带 key 打日志 |
+| `acp.js` | 兜底：`handleLine` 里任何 listener 抛错都只被 report（`onError`，默认 `console.warn`）。它跑在 socket handler 里，这里没有「让它崩一下看看」的余地 |
+
+测试也补了同一个漏洞：记录器的 `append` 以前**什么都收**（docstring 却写着「pin the field shapes DSH requires」），而失败工具那条断言写成 `isError === true \|\| error !== undefined`——`\|\|` 的后半截正好是 store 拒绝的那个组合，一个「或」接受了一种会致命的状态。现在记录器按 store 的规矩拒绝、断言要求两个字段都在；把 `isError` 去掉，测试会原样打出 store 那句话。
 
 字段形状取自 `.ref/` 里提取的 DSH 生成类型（不是猜的）：`MessageBase { id, content, source }`、`TextBlock { type:'text', text }`、`ToolResultMessage { role:'tool', source:{kind:'tool',callId}, toolCallId, isError? }`。
 
