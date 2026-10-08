@@ -87,6 +87,11 @@ DSH 的聊天框                                            ← GUI
 | `chat.js` | 把 `view.update` 包在 try 里——渲染失败算**这条对话**的失败，带 key 打日志 |
 | `acp.js` | 兜底：`handleLine` 里任何 listener 抛错都只被 report（`onError`，默认 `console.warn`）。它跑在 socket handler 里，这里没有「让它崩一下看看」的余地 |
 
+**续一条已有会话还会踩两个坑，都是「没有那个通知」造成的：**
+
+- **`loadSession` 用的就是实时那套 converter**，所以历史上「人说的话」是以 `user_message_chunk` 回来的——而 `view.js` 只认 `agent_message_chunk` / `tool_call` / `tool_call_update`，于是**整段历史的提问全被丢掉**，只剩工具调用（真机上就是一连串 shell 命令，没有一句人话）。现在认这个种类，并且和实时路径**不重复**：实时的那句话是 `userTurn` 自己记的，agent 随后会把同一条回显回来，文本相同就跳过。
+- **replay 没有「结束」通知，也没有 turn end**。第一条回放的消息就 `startTurn()` 了，没人关它——于是 DSH 把整段历史当成一轮**正在进行**的对话（界面上就是永远停在「正在分析请求」，回放出来的内容也不结账）。所以续会话成功后由客户端补一次 `historyDone()`。注意这只对 `loadSession`（会重放）成立：`session/resume` 明确不回放 transcript，那种情况下什么都不用关。
+
 测试也补了同一个漏洞：记录器的 `append` 以前**什么都收**（docstring 却写着「pin the field shapes DSH requires」），而失败工具那条断言写成 `isError === true \|\| error !== undefined`——`\|\|` 的后半截正好是 store 拒绝的那个组合，一个「或」接受了一种会致命的状态。现在记录器按 store 的规矩拒绝、断言要求两个字段都在；把 `isError` 去掉，测试会原样打出 store 那句话。
 
 字段形状取自 `.ref/` 里提取的 DSH 生成类型（不是猜的）：`MessageBase { id, content, source }`、`TextBlock { type:'text', text }`、`ToolResultMessage { role:'tool', source:{kind:'tool',callId}, toolCallId, isError? }`。

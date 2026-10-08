@@ -79,11 +79,20 @@ export async function openAcpChat(options) {
       opened = await acp.newSession(cwd);
     } else if (capabilities.loadSession === true) {
       opened = await acp.loadSession(sessionId, cwd);
+      // `session/load` replays the whole history, one notification at a time, and
+      // then stops — no "history over", and no turn end either. The first replayed
+      // message opens a turn in the view, so leaving it open leaves the chat
+      // looking like it is still thinking, forever.
+      view.historyDone();
     } else if (capabilities.sessionCapabilities?.resume !== undefined) {
       // `session/resume` exists because replaying a whole transcript is not
       // always wanted — or implemented. DSH's own server is in this group, and it
       // answers `session/load` with "Method not found".
       opened = await acp.resumeSession(sessionId, cwd);
+      // Resume hands back the tail of the conversation rather than all of it, and
+      // closes nothing: whatever turn it opened in the view has to be closed by
+      // the client, or the conversation reads as permanently in progress.
+      view.historyDone();
     } else {
       throw new Error(
         `${provider} cannot continue an existing session: it offers neither session/load nor session/resume`,

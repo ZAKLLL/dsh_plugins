@@ -1122,7 +1122,15 @@ assert.equal(typeof readerModel[0].props.title, "string", "with a tooltip");
   // chip instead — that one renders the actual agent name.
   assert.ok(typeof input[0].props.placeholder === "string" && input[0].props.placeholder !== "", "with a placeholder");
   const who = hostElements(dock.tree, "sh-acp-dock-who").map(textOf).join("");
-  assert.ok(/codex/i.test(who), `the dock must name the agent that answers, got ${JSON.stringify(who)}`);
+  // Compared against the conversation's own agent rather than a hard-coded name:
+  // which session this block picks up depends on what the machine is running, and
+  // a literal here turns that into a failure about the machine instead of about
+  // the dock. The chip's job is to name whoever is answering.
+  const preset = String(created.header.agentPreset ?? "");
+  assert.ok(
+    preset !== "" && who.toLowerCase().includes(preset.toLowerCase()),
+    `the dock must name the agent that answers: ${JSON.stringify(who)} for ${JSON.stringify(preset)}`,
+  );
   assert.equal(typeof input[0].props.title, "string", "and a tooltip saying who holds the conversation");
   assert.equal(input[0].props.disabled, false, "an idle conversation accepts typing");
 

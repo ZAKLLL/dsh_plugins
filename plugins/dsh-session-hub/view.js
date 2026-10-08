@@ -68,6 +68,15 @@ export function createAcpView(options) {
   /** The assistant message being streamed, if any. */
   let current = null;
   const toolNames = new Map();
+  /**
+   * The person's last prompt, waiting for the agent to echo it back.
+   *
+   * A live prompt is recorded by `userTurn`; the agent then reports the same
+   * message as `user_message_chunk`, and appending it twice would double every
+   * question. A *replayed* one has no such twin — it is the only copy of the
+   * history's human half — so the two cases have to be told apart.
+   */
+  let echoOf = null;
 
   const startTurn = () => {
     if (open) return;
@@ -134,6 +143,27 @@ export function createAcpView(options) {
     update(params) {
       const update = params?.update ?? {};
       const kind = update.sessionUpdate;
+
+      // The person's own words. Live, this is the agent echoing the prompt that
+      // `userTurn` already recorded — skipped. Replayed, this is the only copy:
+      // the adapter sends a resumed conversation's history back through the same
+      // converter, and the view used to drop every `user_message_chunk`, so a
+      // resumed chat showed the tools and none of the questions they answered.
+      if (kind === "user_message_chunk") {
+        const said = textOf(blocksOf(update.content));
+        if (said === "") return;
+        if (said === echoOf) {
+          echoOf = null;
+          return;
+        }
+        startTurn();
+        session.append(
+          "user/message",
+          { id: nextId(), role: "user", content: [{ type: "text", text: said }], source: { kind: "user" } },
+          { surfaceOp: "append" },
+        );
+        return;
+      }
 
       if (kind === "agent_message_chunk") {
         startTurn();
@@ -211,11 +241,27 @@ export function createAcpView(options) {
     /** A turn the person sent, so their own words appear in the view too. */
     userTurn(text) {
       startTurn();
+      echoOf = text;
       session.append(
         "user/message",
         { id: nextId(), role: "user", content: [{ type: "text", text }], source: { kind: "user" } },
         { surfaceOp: "append" },
       );
+    },
+
+    /**
+     * The agent finished replaying a resumed conversation.
+     *
+     * `session/load` sends the history back one message at a time and then simply
+     * stops. There is no "history over" notification and no turn end either, but
+     * the first replayed message opened a turn — so without this the conversation
+     * sits inside a turn forever: DSH shows it as still working ("正在分析请求")
+     * and never commits what was replayed. Closing it here is what makes a
+     * resumed conversation read as history rather than as an agent that never
+     * finishes.
+     */
+    historyDone() {
+      closeTurn({ kind: "completed" });
     },
 
     /** Abandon whatever is open, for a session being torn down mid-answer. */

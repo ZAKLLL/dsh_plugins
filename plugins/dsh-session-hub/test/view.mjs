@@ -179,6 +179,50 @@ const SURFACE = new Set(["user/message", "assistant/message", "tool/result"]);
   console.log("  tool: a failure is marked, not shown as success");
 }
 
+/* ---- a resumed conversation ----------------------------------------- */
+{
+  // `session/load` replays history through the same converter the live stream
+  // uses: the person's lines come back as `user_message_chunk`, which this view
+  // used to drop entirely, and there is no "history over" notification — so the
+  // turn the first replayed message opened has to be closed by the client.
+  const session = recorder();
+  const view = createAcpView({ session });
+  view.update({ update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "先看下仓库" } } });
+  view.update({ update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "看一下。" } } });
+  view.update({ update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "（想）" } } });
+  view.update({ update: { sessionUpdate: "tool_call", toolCallId: "c1", title: "git status", status: "in_progress" } });
+  view.update({
+    update: { sessionUpdate: "tool_call_update", toolCallId: "c1", status: "completed", content: { type: "text", text: "clean" } },
+  });
+  view.historyDone();
+
+  const users = session.ofType("user/message");
+  check(users.length === 1, `a replayed conversation must show the person's own turns, got ${users.length}`);
+  check(users[0].data.content?.[0]?.text === "先看下仓库", "with what they actually said");
+  check(session.ofType("assistant/message").length === 1, "and the agent's answers alongside them");
+  // Closed on purpose: DSH renders an open turn as still working, so a replay
+  // that never ends reads as an agent that never finishes.
+  const ends = session.ofType("turn/end");
+  check(ends.length === 1, `a replay must be closed by the client, got ${ends.length} turn ends`);
+  check(ends[0].data.reason?.kind === "completed", "as a finished turn, not an interrupted one");
+  console.log("  resume: replayed questions and answers land, and the turn closes");
+}
+
+/* ---- a live prompt is not doubled ------------------------------------ */
+{
+  const session = recorder();
+  const view = createAcpView({ session });
+  view.userTurn("你好");
+  // The agent reports the same message back as it streams the turn.
+  view.update({ update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "你好" } } });
+  view.endTurn("end_turn");
+  check(
+    session.ofType("user/message").length === 1,
+    "the agent's echo of the person's own prompt must not become a second copy of it",
+  );
+  console.log("  prompt: the echo is not a second copy");
+}
+
 /* ---- cancellation --------------------------------------------------- */
 {
   const session = recorder();
