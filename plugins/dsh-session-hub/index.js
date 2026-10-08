@@ -23,7 +23,7 @@
  */
 
 import { execFile, spawn } from "node:child_process";
-import { chatOps, openWaysFor } from "./ops/chat.js";
+import { chatOps, openWaysFor, stopAllChats } from "./ops/chat.js";
 import { environmentOps } from "./ops/environment.js";
 import { opRegistry } from "./ops/op.js";
 import dshSource from "./sources/dsh.js";
@@ -2878,6 +2878,11 @@ export function apply(ctx, config) {
       }
     };
   }, "session-hub: /api route");
+
+  // A reload replaces `ops/chat.js`, and its map of live conversations goes with
+  // it — so the agent processes the old generation started are stopped here.
+  // Otherwise every save leaks one agent per open conversation.
+  ctx.effect(() => () => stopAllChats(), "session-hub: live conversations");
 
   // The menu bar reads the same `preview` op the browser does, so the two can
   // never disagree about what is running, and a machine chosen from it goes

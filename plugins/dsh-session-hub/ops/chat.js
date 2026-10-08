@@ -272,6 +272,31 @@ export function openWaysFor(adapter, card) {
   return ways;
 }
 
+/**
+ * Stop every live conversation.
+ *
+ * A reload replaces this module, and the `chats` map goes with it: whatever
+ * generation started those agent processes is gone, and nothing else knows they
+ * exist. Without this, every save leaks one agent per open conversation.
+ *
+ * @returns {number} How many conversations were stopped.
+ */
+export function stopAllChats() {
+  let stopped = 0;
+  for (const [key, live] of chats) {
+    // A decision this conversation was waiting on is over with it.
+    cancelPermissionsFor(key);
+    try {
+      live.chat.stop();
+      stopped += 1;
+    } catch {
+      /* Already gone. */
+    }
+    chats.delete(key);
+  }
+  return stopped;
+}
+
 export const chatOps = [
   defineOp({
     name: "chat",

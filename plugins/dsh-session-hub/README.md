@@ -1106,6 +1106,42 @@ openPlan: (card) => [
 >
 > 看到这个就说明跑的是老宿主，重启即可。
 
+### 怎么让「改宿主代码不用重启」成立
+
+DSH 自带 `@deepseek-ai/dsh-hmr`，但 base bundle 给它的配置是 `root: []`——**只监听 profile 配置，不监听模块源码**。所以：
+
+| 改什么 | 默认行为 | 打开模块监听后 |
+| --- | --- | --- |
+| `cordis.patch.yml`（配置） | **立即生效**（实测 8 秒内，改完再改回去也对） | 同左 |
+| 插件的宿主侧 `.js`（`index.js` / `ops/*` / `sources/*` …） | 必须重启 | ~2 秒后自动重载 |
+| 客户端 `client.js` | 刷新页面即可 | 同左 |
+
+打开方式是在 **profile 补丁**里补一行（`~/.dsh/profiles/<profile>/cordis.patch.yml`，注意补丁是**整块替换**该行的 `config`，不是合并）：
+
+```yaml
+- id: hmr
+  disabled: false
+  config:
+    root:
+      - "."
+      - /Users/zakl/projects/dsh_plugins/plugins
+```
+
+两个坑都在这一行里：
+
+1. **只写 `"."` 不够**。base 的 `ignored` 默认含 `**/node_modules`，而插件是从 profile 的 `node_modules` **软链**过来的（`link:` 依赖），所以按软链路径走会被忽略掉；要监听的必须是插件的**真实目录**。`"."` 留着是为了 profile 自己的文件。
+2. **得在启动前配好**。实测：补丁改完不重启，**配置类**改动会立即生效，但**模块监听不会建立**——`root` 只在 hmr 服务建起来时读一次。所以这一步仍然要 **⌘Q 重启一次**，之后就都是自动的。
+
+重载会**重新求值整个模块图**，所以旧的一代必须把自己起的 agent 停掉：`apply` 里加了
+
+```js
+ctx.effect(() => () => stopAllChats(), "session-hub: live conversations");
+```
+
+`ops/chat.js` 里那张「活着的对话」表随模块一起消失，不停就是**每存一次盘泄漏一个 agent 进程**。
+
+仍然需要重启的三种情况：动了框架依赖（HMR 会调 `loader.exit()`）、插件目录**搬家**（`link:` 失效），以及换 profile。
+
 ---
 
 ## 让别的 agent 注册进来

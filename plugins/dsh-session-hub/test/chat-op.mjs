@@ -18,7 +18,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 import dshAdapter from "../sources/dsh.js";
 import codexAdapter from "../sources/codex.js";
 import opencodeAdapter from "../sources/opencode.js";
-import { acpCommandFor, chatTranscript, openWaysFor } from "../ops/chat.js";
+import { acpCommandFor, chatTranscript, openWaysFor, stopAllChats } from "../ops/chat.js";
 
 // The plugin keeps its own files under this; a scratch directory keeps the test
 // from reading the person's real pins and environment choice.
@@ -326,6 +326,19 @@ console.log(`  stop: reported, idempotent, and a closed conversation refuses`);
   check(closed.ok === true && closed.stopped === true, "and close it again");
   process.env.DSH_SESSION_HUB_ACP = restore;
   console.log(`  dsh: resumed over session/resume, answered, closed`);
+
+  // A reload replaces `ops/chat.js` and takes its map of live conversations with
+  // it, so the generation on its way out has to stop the agents it started —
+  // otherwise every save leaks one agent per open conversation.
+  const reopened = await call({ op: "chat", action: "open", key: dshCard.key });
+  check(reopened.ok === true, "reopen it for the reload check");
+  const before = await call({ op: "chat", action: "read" });
+  check((before.chats ?? []).length === 1, "the conversation is listed while it is open");
+  check(stopAllChats() === 1, "a reload must stop every live conversation");
+  const after = await call({ op: "chat", action: "read" });
+  check((after.chats ?? []).length === 0, "and leave none of them behind");
+  check(stopAllChats() === 0, "stopping again is not an error");
+  console.log("  reload: live conversations are stopped, not leaked");
 }
 
 /* ---- choosing a way, rather than falling through -------------------- */
