@@ -78,7 +78,7 @@ root    :  session_id=019ed32f…  id=019ed32f…
 | 原能力 | 现在在哪 |
 | --- | --- |
 | 远端会话的读取/删除/配置 | session-hub 的 store 缝隙 + 环境切换（**已实测**：`215` 上读到 18 条会话） |
-| tty 在**侧栏内置终端**里 `ssh -t` | session-hub 的客户端（`openTabFromTarget("terminal")` + 轮询到可写再 `write`），**已并入并有渲染测试** |
+| tty 在**侧栏内置终端**里 `ssh -t` | session-hub 的客户端（`openTabFromTarget("terminal")` + 轮询到可写再 `write`）。**现在是退路而不是默认**：cmux 拒绝时的提示里，它是「输进这个窗口的终端」那一项（见第 6 节）；一条命令直接交回客户端的 `tab: true` 路径也还在 |
 | 远端 `dsh web`（端口转发 + 抓 token） | **放弃**：它的用途是「在本地看远端会话」，而 session-hub 现在直接读远端会话，这条路已无必要 |
 | 远端机器概览 | 由 session-hub 的「⚙ 机器」取代（读 `~/.ssh/config` + 探活 + 每个 agent 的存在性） |
 
@@ -221,9 +221,11 @@ schema.json**、流式 `session/update`、`session/request_permission` 走注入
 - [x] **远端删除接上了，并且把一条会静默失效的护栏补上**：本机删除的三条护栏里，「还在跑就不许删」在远端**不可能生效**（liveness 来自本机进程表/cmux 记录），而删除照样会成功——卡片看起来空闲、日志没了、无人提醒。现在远端删除默认拒绝（`code: "liveness-unknown"`，指名机器），拿到明确确认（`force: true`）才放行；**`delete-many` 的守卫必须写在批量入口**，因为它的循环给每个 key 都传 `force`，逐会话检查永远走不到（把这条守卫删掉，测试立刻变红）。客户端弹窗在远端**先要求勾选**才让按钮可用。`test/remote.mjs` 真删远端文件：拒绝时无 `deleted` 字段、放行时 `target` 是远端路径、文件消失、**对面的 `session_index.jsonl` 也通过同一个 store 被摘干净**。
 - [x] **远端 liveness 真的过去了**：`host.js` 把「跑一条命令」抽成第二个能力（`exec`），`scanAgentProcesses()` 与 `cwdOf()` 改成问**当前环境**——本机 `/bin/sh -c`、远端 `ssh sh -c`。`ps -eo pid=,etime=,args=` 在 macOS/Linux 输出同样字段（无平台分支），cwd 用 `/proc` 优先、`lsof` 回落。**实测**：在 `215` 上起一个叫 `codex` 并声明真实会话 id 的 shebang 进程 → 远端 list 报 `runningCount: 1` + 正确 pid；同一台机器上**别人的** codex 进程没被认领。删除判断随之精确：看见在跑 → `code: "running"`；没看见 → 仍是 `liveness-unknown`（远端更弱：只有报 id 或 cwd 对得上才匹配得到，「没看见」≠「没在跑」）。
 - [x] **远端慢的三件事**（实测 冷 47.3s→5.3s，热 16.9s→2.0s）：ssh 连接复用（`ControlMaster`+`%C`+`ControlPersist`，1.34s→0.24s/次，放在 `ssh.js` 这个唯一入口）、一次扫描的 stat 只取一次（批量 `statMany` 之后不再逐卡问）、六个源并发取（`mapLimit` 保序，坏源降级为少一个源）。
+- [x] **「回到刚离开的机器」不该是第二次首次访问**：路径缓存（cards / models / previews / readings）改成**每台机器一套**（`environmentCaches` + `adoptEnvironmentCaches`），切换是**换**而不是丢——丢掉才是切换里最贵的一半，重扫一个刚离开的机器等于把它的每个文件再读一次。**不能共用**的原因写在代码里：两台 Mac 都有 `/Users/zakl/.claude/…`，串了就是「把本机会话显示成那台的」。`clearEnvironmentCaches()` 只清**机器级**的东西（进程表、cmux 记录、workspace 列表、`lastCards`），路径键的那些留着。`test/remote.mjs` 8b 用假 ssh 数调用次数：第二次访问必须**严格少于**第一次，且切回本机后远端卡片不能残留。
+- [x] **`ControlPersist` 60 → 300 秒，并配心跳**：M→N→M 是切换器最常见的走法，过一分钟回来每次都要重新握手。放宽得快就得让死连接快点被发现，否则一段随网络变化死掉的连接会作为 socket 继续「活着」，下一次调用挂到操作系统自己发现为止——`ServerAliveInterval=15` + `ServerAliveCountMax=3` 让 master 在约 45 秒内回落。这两条都是真机上的往返体验逼出来的，不是猜的。
 - [x] **机器管理**：环境条与右栏都有「⚙ 机器」。候选来自 `~/.ssh/config`（解析别名+HostName/User/Port，**跳过通配符与取反**）、remote-agent 发布的、插件配置的、以及面板自己记的；每行标来源，可启用/停用/测试/编辑/忘记。状态文件升到 v2 且**仍读 v1**；`writeActiveId` 改成读-改-写，否则切机器会抹掉机器列表。关掉正在看的那台会送回本机。`hosts` op **唯一不设可达性护栏**——它是从连不上的机器里出来的路。
 - [x] **补上 README 声称存在、实际不存在的静态检查**：`test/imports.mjs`，两个方向——「用了没导入」（就是当年 `codex.js` 那个被 try/catch 吞掉的 ReferenceError）与「导入了没用」。先剥注释和字面量再分析（否则每句 JSDoc 的 `@property {() => …} readTail` 都会被读成调用）。**它立刻抓出 39 个死导入**（index.js 10 个：`shq`/`homedir`/`UNTITLED`…；五个 adapter 仍整条导入已被搬走的 `node:zlib`/`node:fs` 助手）。写这个检查时自己踩了一次：模板字面量里的 `${shq(x)}` 被整段抹掉，于是它把**还在用的** `shq` 判成死导入并删掉——**另一个方向当场把它抓回来**，这正好证明两个方向都得留。
-- [x] **移除 `dsh-remote-agent`（已完成）**：按「两边都用同一个 client 抽象」的方向重构后，它还剩三样只在那边的能力——远端 `dsh web` 的启动/端口转发/抓 token、**侧栏内置终端**里的 `ssh -t`、远端机器概览。远端 web 模式的价值已被 session-hub 直接读远端会话取代；侧栏终端那条是真实的 UX 缺口。计划：先把侧栏终端按 `host.invocation()` 的方式接上（它现在走 cmux/Terminal.app），再把机器清单迁进 session-hub（否则删掉后 `⇄ pro14` 会从环境条消失），最后卸载。
+- [x] **移除 `dsh-remote-agent`（已完成）**：按「两边都用同一个 client 抽象」的方向重构后，它还剩三样只在那边的能力——远端 `dsh web` 的启动/端口转发/抓 token、**侧栏内置终端**里的 `ssh -t`、远端机器概览。远端 web 模式的价值已被 session-hub 直接读远端会话取代；侧栏终端那条是真实的 UX 缺口。计划：先把侧栏终端按 `host.invocation()` 的方式接上，再把机器清单迁进 session-hub（否则删掉后 `⇄ pro14` 会从环境条消失），最后卸载。**后续修正**：「接上侧栏终端」这一步后来被第 6 节改成**退路**——默认走 cmux，只有 cmux 拒绝时才问要不要输进这个窗口的终端。
 
 
 **已知边界（写下来免得当成已处理）**：
@@ -239,6 +241,36 @@ schema.json**、流式 `session/update`、`session/request_permission` 走注入
 - 顺手清掉 `claude.js` / `dsh.js` / `pi.js` 里重构后残留的**整条未使用的 `node:fs/promises` 导入**——它让 adapter 看起来可能碰文件系统，正是上面两条 bug 的温床。
 
 
+
+---
+
+## 6. cmux 先定位、失败要问、以及能停掉一个会话（**代码与自动化验收已完成**，真机点一次待做）
+
+**背景**：三个抱怨，一个方向——「打开」应该落到**已经有那个项目的地方**，而不是每次再开一个新的：
+
+1. 在 cmux 里打开时，**优先定位现有的**：按 workspace，远端就是 `<别名>@<工作区>`；
+2. 现在打开会**同时唤起一个普通终端**，不想要；
+3. 实时那一格希望有一个**就地 kill 会话**的功能。
+
+**决定**：
+
+- **存储身份是 workspace，不是会话**。名字是「代码在哪」：本机 `<项目目录名>`，远端 `<ssh 别名>@<项目目录名>`（如 `215@work_tree_dev`）。一个项目一个 workspace，第二个会话进同一个 workspace 的第二个 tab。按会话命名会让每次「继续」都多一个工作区，就是抱怨 2 的另一种形态。
+- **三个台阶，然后在拒绝处停下**：① cmux 已经在跑这个会话（session 记录里有 `workspace_id` 且 pid 活着）→ 只 `select-workspace` 聚焦，**不 resume 第二份**；② 这个项目已有 workspace（标题等于工作区名）→ `select-workspace` + `new-surface --command "cd <cwd> && <resume>"`（**新 tab，绝不 `send` 进正在跑的 tab**）；③ 都没有 → `new-workspace --name <工作区名>`；④ cmux 拒绝 → `kind: "cmux-failed"` 交回客户端。**第 ④ 步不再自动掉到 Terminal.app**——那个静默降级就是「顺手唤起普通终端」的来源。`native: true` 是提示里那个答案，也是唯一会开 Terminal.app 的路径。
+- **socket 已经存在时不拉 cmux**：socket 在、命令被拒 = 权限回答（cmux 只接受它自己启动的进程），拉起/聚焦改变不了它，只会无端多一个窗口。
+- **kill 是 `SIGTERM`，只此一种**：让 agent 有机会把 store 冲干净。客户端先弹确认框（不可逆），宿主侧拒绝不在跑的会话（`code: "not-running"`）；本机与远端同一套 op，远端那条走 `host().exec()` 杀对面的 pid。
+
+**已完成**：
+
+- [x] **宿主**：`launchInTerminal` → `launchNativeTerminal`（只会被 `native: true` 或「没有 cmux」用到）；新增 `cmuxWorkspaceKey` / `findCmuxWorkspace`（session 记录的 `workspace_id` ∪ workspace 列表的标题，列表走 legacy `list-workspaces --json`）；`openInTerminal` 重写成上面那三个台阶 + `cmux-failed`；`openOnRemote` 默认走 cmux（`tab: true` 才是旧的 terminal-command）；`spawnSession` 同样。
+- [x] **kill op**：`refreshLive(force)` → 取 pid → 不在跑就拒 → `kill -TERM` → 清 `processCache` / `cmuxCache`（否则下一次 3 秒轮询还报「在跑」，按钮看起来没生效）。
+- [x] **客户端**：实时格与详情页脚多一个停止按钮（**只在有独立 pid 时出现**，DSH 进程内会话没有），确认框写明 agent/会话/pid；cmux 拒绝时弹提示，把 cmux 原话原样摆出，两个答案是「输进这个窗口的终端 tab」和「用 Terminal.app 打开」；两个组件注册进 `shell.overlay`（`session-hub-fallback` / `session-hub-kill`），`render` 测试的注册数从 9 → 13。
+- [x] **`test/cmux.mjs`（新）**：假 cmux CLI 记下每次 argv，逐条断言三个台阶——新建的 `--name`/`--cwd`/`--command`、复用只发 `select-workspace` + `new-surface`（且带 `cd`）而**没有第二个 `new-workspace`**、已在跑的会话只 `select-workspace`。远端那两级用 `hosts save` 加一台假机器（带 `home`/`dshHome`，否则切换要等探针）后断言 `<别名>@<项目>` 命名、以及远端 tab **不带本机 `cd`**。
+- [x] **`test/kill.mjs`（新）**：真起一个假 agent（进程名 `claude`、参数带真 session id），进程表用 `parseProcesses` 造行喂进去（这台开发机的 `ps` 被沙箱挡住，测试不该依赖「恰好有谁在跑」），断言 pid 来自进程表、`SIGTERM` 真的送达并退出、key 认不出和「没在跑」两条都拒绝**且拒绝时进程还活着**。
+- [x] `test/render.mjs` 扩容：停止按钮（确认前一个信号不发、确认后只问宿主一次、问的是那一格的 key）、cmux 拒绝提示（原话、两个答案分别走 tab 与 `native: true`）；顺手修掉两处新行为带来的旧断言（一格从 1 个按钮变 2 个、页脚从 3 个变 4 个）。
+
+**剩余（需要你）**：
+
+- [ ] **在真机上点一次**：cmux 只接受它自己启动的进程连 socket，所以从开发 shell 里发不出任何一条 cmux 命令——三层分支只有假 CLI 验过。要看的：点「在 cmux 继续」是不是**聚焦/加 tab**而不是再开一个 workspace；同项目第二个会话是否落在同一个 workspace；远端那条的名字是不是 `<别名>@<项目>`；以及**普通终端不再被顺手唤起**。
 
 ---
 

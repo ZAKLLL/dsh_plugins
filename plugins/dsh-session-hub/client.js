@@ -56,6 +56,10 @@ window.__ModuleLoader__.load({
       openInDsh: "Open in DSH",
       resumeIn: "Resume in {terminal}",
       opened: "Resumed in {terminal}",
+      cmuxFailedTitle: "cmux could not open it",
+      cmuxFailedBody: "cmux answered:",
+      useNative: "Open in Terminal.app",
+      typeInTab: "Type it into this window's terminal",
       copied: "Resume command copied",
       manual: "Run this in a terminal",
       running: "running",
@@ -108,6 +112,13 @@ window.__ModuleLoader__.load({
       liveHookSource: "reported through a hook",
       liveStoreSource: "read from its own session store",
       liveIdle: "No agent is running right now",
+      killSession: "Stop this agent",
+      killTitle: "Stop this agent?",
+      killBody: "Sends SIGTERM to {agent}'s process ({pid}). The agent gets to flush its own session store; a process may also ignore the signal.",
+      killRemote: "That process runs on {label} — the signal goes there over ssh.",
+      killAction: "Stop it",
+      killing: "Stopping…",
+      killed: "Sent SIGTERM to {agent}",
       reference: "Reference this session in the draft",
       focusIn: "Jump to the {terminal} window it is already running in",
       openInVscode: "Open this project in VS Code",
@@ -256,6 +267,10 @@ window.__ModuleLoader__.load({
       openInDsh: "在 DSH 打开",
       resumeIn: "在 {terminal} 继续",
       opened: "已在 {terminal} 唤起",
+      cmuxFailedTitle: "cmux 打不开这条会话",
+      cmuxFailedBody: "cmux 的回答：",
+      useNative: "用 Terminal.app 打开",
+      typeInTab: "输进本窗口的终端",
       copied: "续接命令已复制",
       manual: "请在终端执行",
       running: "运行中",
@@ -308,6 +323,13 @@ window.__ModuleLoader__.load({
       liveHookSource: "由 hook 上报",
       liveStoreSource: "从它自己的会话记录读取",
       liveIdle: "目前没有 agent 在运行",
+      killSession: "结束这个 agent",
+      killTitle: "结束这个 agent？",
+      killBody: "会给 {agent} 的进程（{pid}）发 SIGTERM。agent 有机会把自己的会话记录落盘；进程也可能忽略这个信号。",
+      killRemote: "这个进程跑在 {label} 上——信号会通过 ssh 发到那边。",
+      killAction: "结束它",
+      killing: "正在结束…",
+      killed: "已向 {agent} 发出 SIGTERM",
       reference: "把这条会话引用进草稿",
       focusIn: "跳到它正在运行的 {terminal} 窗口",
       openInVscode: "用 VS Code 打开这个项目",
@@ -757,6 +779,17 @@ window.__ModuleLoader__.load({
     const spawning = createStore(null);
     /** The row whose ways are being chosen, or null. */
     const ways = createStore(null);
+    /**
+     * A cmux call that refused, waiting for the person's answer.
+     *
+     * `{ action: "open"|"spawn", key, agent, cwd, command, reason, environment,
+     * label, at }` — cmux is the transport this panel prefers, and when it says
+     * no, opening Terminal.app anyway is a second window nobody asked for. The
+     * answer here is what decides; nothing opens by itself.
+     */
+    const fallback = createStore(null);
+    /** The running session awaiting a stop confirmation, or null. */
+    const killing = createStore(null);
     /** Live ACP conversations by the DSH session they render in. */
     const chats = createStore(new Map());
     /** Bumped after a destructive change so every mounted body reloads. */
@@ -1314,6 +1347,20 @@ window.__ModuleLoader__.load({
       },
         h("path", { d: "M4.2 4.2l7.6 7.6" }),
         h("path", { d: "M11.8 4.2l-7.6 7.6" }));
+    }
+
+    /**
+     * A stop square.
+     *
+     * Round on purpose: `SIGTERM` is a request, not a kill, and a scissors or a
+     * cross would promise an outcome the signal does not guarantee.
+     */
+    function StopIcon() {
+      return h("svg", {
+        viewBox: "0 0 16 16", width: 13, height: 13, fill: "none", stroke: "currentColor",
+        strokeWidth: 1.5, "aria-hidden": true,
+      },
+        h("rect", { x: 3.6, y: 3.6, width: 8.8, height: 8.8, rx: 2.2 }));
     }
 
     /** The agents a project can start a session with, in a stable order. */
@@ -1885,7 +1932,10 @@ window.__ModuleLoader__.load({
           if (result.kind === "terminal-command") {
             await runRemoteCommand(result.command, {
               // The Host opens a window of its own when the tab cannot be driven.
-              onLaunch: () => hub("open", { key: card.key, launch: true }),
+              // Both flags go: this generation reads `native`, and a Host that has
+              // not been restarted yet only knows `launch` — a client bundle
+              // updates on refresh, the Host half does not.
+              onLaunch: () => hub("open", { key: card.key, launch: true, native: true }),
               onCopy: async (reason) => {
                 try {
                   await navigator.clipboard.writeText(result.command);
@@ -1899,6 +1949,22 @@ window.__ModuleLoader__.load({
             say(t("openedEditor", { editor: result.terminal ?? "the app" }));
           } else if (result.kind === "focus") {
             say(t("focused", { terminal: result.terminal ?? "cmux" }));
+          } else if (result.kind === "cmux-failed") {
+            // cmux was the transport and it refused. Ask before opening anything
+            // else: a second terminal beside the one that was asked for is the
+            // outcome this prompt exists to prevent.
+            fallback.set({
+              action: "open",
+              key: card.key,
+              via,
+              command: result.command ?? null,
+              cwd: result.cwd ?? null,
+              reason: result.reason ?? "",
+              environment: typeof result.environment === "string" ? result.environment : null,
+              label: `${card.agentLabel} · ${card.title}`,
+              at,
+            });
+            close?.();
           } else if (result.kind === "cmux" || result.kind === "terminal") {
             say(t("opened", { terminal: result.terminal ?? "terminal" }));
           } else {
@@ -3274,6 +3340,9 @@ window.__ModuleLoader__.load({
         // modes offer identical verbs.
         const liveContinue = React.useCallback((card) => continueSession(card, face, noop), [face]);
         const liveOpen = React.useCallback((card, event) => openSession(card, noop, null, anchorOf(event)), []);
+        // The stop control lives with the tile, but the confirmation is an
+        // overlay: a dialog rendered inside the Sidebar's pane would be clipped.
+        const liveKill = React.useCallback((session) => killing.set({ session }), []);
         return h(
           "div",
           { className: "sh-sidebar" },
@@ -3311,6 +3380,7 @@ window.__ModuleLoader__.load({
                 h(LivePanel, {
                   onContinue: liveContinue,
                   onOpen: liveOpen,
+                  onKill: liveKill,
                   transcriptCache,
                   onDragState: noop,
                 }),
@@ -3662,6 +3732,220 @@ window.__ModuleLoader__.load({
       }
 
       /**
+       * cmux refused: what happens instead.
+       *
+       * A floating panel rather than a dimmed backdrop, because the decision
+       * belongs to the control that was clicked, and the command it would run is
+       * shown so the answer is not a guess. Nothing here opens a window on its
+       * own: preferring cmux is the whole point, and opening Terminal.app anyway
+       * is exactly the second window this asks about.
+       */
+      function FallbackDialog() {
+        const state = React.useSyncExternalStore(fallback.subscribe, fallback.get, fallback.get);
+        const [busy, setBusy] = React.useState(false);
+        const [error, setError] = React.useState(null);
+
+        const close = React.useCallback(() => {
+          if (busy) return;
+          fallback.set(null);
+        }, [busy]);
+
+        useEscape(state !== null, close);
+        React.useEffect(() => {
+          setBusy(false);
+          setError(null);
+        }, [state]);
+
+        if (state === null) return null;
+
+        const remoteLabel =
+          state.environment === null ? null : environment.get()?.active?.label ?? state.environment;
+
+        const runNative = async () => {
+          setBusy(true);
+          setError(null);
+          try {
+            const result =
+              state.action === "spawn"
+                ? await hub("spawn", { agent: state.agent, cwd: state.cwd, native: true })
+                : await hub("open", { key: state.key, via: state.via ?? undefined, native: true });
+            if (result.ok !== true) throw new Error(result.error ?? "the native terminal could not be opened");
+            fallback.set(null);
+            say(t("opened", { terminal: result.terminal ?? "Terminal" }));
+            revision.set(revision.get() + 1);
+          } catch (caught) {
+            setError(String(caught?.message ?? caught));
+          } finally {
+            setBusy(false);
+          }
+        };
+
+        const runInTab = async () => {
+          setBusy(true);
+          setError(null);
+          const failure = await typeInTerminalTab(state.command);
+          setBusy(false);
+          if (failure === null) {
+            fallback.set(null);
+            say(t("typedInTerminal"));
+            return;
+          }
+          setError(failure);
+        };
+
+        const at = state.at ?? null;
+        const place =
+          at === null
+            ? { left: "50%", top: "50%", transform: "translate(-50%, -50%)" }
+            : {
+                left: `max(8px, min(${Math.round(at.x)}px, calc(100vw - 372px)))`,
+                top: `max(8px, min(${Math.round(at.y)}px, calc(100vh - 264px)))`,
+              };
+
+        return h(
+          "div",
+          { className: "sh-backdrop sh-backdrop-clear", onClick: close },
+          h(
+            "div",
+            {
+              className: "sh-card sh-card-ways sh-pop",
+              style: place,
+              role: "dialog",
+              "aria-modal": "false",
+              "aria-label": t("cmuxFailedTitle"),
+              onClick: (event) => event.stopPropagation(),
+            },
+            h(
+              "div",
+              { className: "sh-head" },
+              h(HubIcon, { size: 16 }),
+              h("span", { className: "sh-title sh-pop-title" }, t("cmuxFailedTitle")),
+              state.label !== null && state.label !== undefined && h("span", { className: "sh-sub" }, state.label),
+              h("button", { type: "button", className: "sh-btn sh-close", onClick: close, title: t("close"), "aria-label": t("close") }, "✕"),
+            ),
+            h("div", { className: "sh-sub sh-ways-note" }, t("cmuxFailedBody")),
+            // cmux's own words, verbatim: a paraphrase of "not permitted" reads
+            // as a plugin bug, and the real one names what to do about it.
+            state.reason !== null && state.reason !== "" && h("div", { className: "sh-way-id" }, state.reason),
+            state.command !== null && state.command !== "" && h("div", { className: "sh-way-id" }, state.command),
+            // Typing into this window's terminal is offered only when the command
+            // carries its own `cd` — a remote open's whole `ssh -t …` does. A local
+            // resume command does not, and this window's tab is not the project's
+            // directory, so it would resume the session somewhere else entirely:
+            // for that case a native window (which starts in the right place) is
+            // the honest answer.
+            remoteLabel !== null &&
+              state.command !== null &&
+              state.command !== "" &&
+              h(
+                "div",
+                { className: "sh-ways", style: { marginTop: 8 } },
+                h(
+                  "button",
+                  { type: "button", className: "sh-way", disabled: busy, onClick: runInTab },
+                  h("span", { className: "sh-way-label" }, t("typeInTab")),
+                ),
+              ),
+            error !== null && h("div", { className: "sh-dialog-danger" }, error),
+            h(
+              "div",
+              { className: "sh-dialog-actions", style: { marginTop: 10 } },
+              h("button", { type: "button", className: "sh-btn", disabled: busy, onClick: close }, t("cancel")),
+              h(
+                "button",
+                { type: "button", className: "sh-btn", disabled: busy, onClick: runNative },
+                busy ? t("loading") : t("useNative"),
+              ),
+            ),
+          ),
+        );
+      }
+
+      /**
+       * Stop a running agent.
+       *
+       * The confirmation is deliberate and thin: the signal is a request, so the
+       * dialog says what it will send and to which process, and the agent gets to
+       * finish its own shutdown. A remote process says which machine the signal
+       * travels to, because "stop" on a pid that is not here is worth saying out
+       * loud.
+       */
+      function KillDialog() {
+        const state = React.useSyncExternalStore(killing.subscribe, killing.get, killing.get);
+        const [busy, setBusy] = React.useState(false);
+        const [error, setError] = React.useState(null);
+
+        const close = React.useCallback(() => {
+          if (busy) return;
+          killing.set(null);
+        }, [busy]);
+
+        useEscape(state !== null, close);
+        React.useEffect(() => {
+          setBusy(false);
+          setError(null);
+        }, [state]);
+
+        if (state === null) return null;
+        const session = state.session;
+        // The live view only ever shows the active machine's processes, so the
+        // environment at the moment of the click is where this pid lives.
+        const remoteLabel = onRemoteEnvironment() ? environment.get()?.active?.label ?? null : null;
+
+        const run = async () => {
+          setBusy(true);
+          setError(null);
+          try {
+            const result = await hub("kill", { key: session.key });
+            if (result.ok !== true) throw new Error(result.error ?? "kill failed");
+            killing.set(null);
+            say(t("killed", { agent: session.agentLabel }));
+            revision.set(revision.get() + 1);
+          } catch (caught) {
+            setError(String(caught?.message ?? caught));
+          } finally {
+            setBusy(false);
+          }
+        };
+
+        return h(
+          "div",
+          { className: "sh-backdrop", onClick: close },
+          h(
+            "div",
+            {
+              className: "sh-dialog",
+              role: "alertdialog",
+              "aria-modal": "true",
+              "aria-label": t("killTitle"),
+              onClick: (event) => event.stopPropagation(),
+            },
+            h("div", { className: "sh-dialog-title" }, t("killTitle")),
+            h(
+              "div",
+              { className: "sh-dialog-session" },
+              h("span", { className: `sh-agent-dot sh-agent-dot-${session.agent}` }),
+              h("span", { className: "sh-row-title" }, session.title),
+            ),
+            h("div", { className: "sh-dialog-meta" }, [session.agentLabel, session.project, session.cwd].filter(Boolean).join(" · ")),
+            h("div", { className: "sh-dialog-warn" }, t("killBody", { agent: session.agentLabel, pid: session.pid })),
+            remoteLabel !== null && h("div", { className: "sh-dialog-danger" }, t("killRemote", { label: remoteLabel })),
+            error !== null && h("div", { className: "sh-dialog-danger" }, error),
+            h(
+              "div",
+              { className: "sh-dialog-actions" },
+              h("button", { type: "button", className: "sh-btn", disabled: busy, onClick: close }, t("cancel")),
+              h(
+                "button",
+                { type: "button", className: "sh-btn sh-danger sh-danger-strong", disabled: busy, onClick: run },
+                busy ? t("killing") : t("killAction"),
+              ),
+            ),
+          ),
+        );
+      }
+
+      /**
        * Start a DSH session in a project.
        *
        * `openWorkspace` is the DSH-native verb: it reuses a blank session in
@@ -3831,11 +4115,32 @@ window.__ModuleLoader__.load({
               await startDshSession(state.cwd, faces);
               say(t("startedDsh"));
             } else {
-              const result = await hub("spawn", { agent, cwd: state.cwd });
+              // `launch: true` asks the Host for a *window* rather than a command
+              // to type: on another machine that window is a cmux workspace named
+              // `<alias>@<project>`, the same as opening a session there. Only a
+              // Host that answers with the old `terminal-command` still gets typed
+              // into this window's tab.
+              const result = await hub("spawn", { agent, cwd: state.cwd, launch: true });
               if (result.ok !== true) throw new Error(result.error ?? "spawn failed");
+              if (result.kind === "cmux-failed") {
+                fallback.set({
+                  action: "spawn",
+                  agent,
+                  cwd: state.cwd,
+                  label: state.label,
+                  command: result.command ?? null,
+                  reason: result.reason ?? "",
+                  environment: typeof result.environment === "string" ? result.environment : null,
+                  at: null,
+                });
+                spawning.set(null);
+                return;
+              }
               if (result.kind === "terminal-command") {
                 await runRemoteCommand(result.command, {
-                  onLaunch: () => hub("spawn", { agent, cwd: state.cwd, launch: true }),
+                  // Same two flags as the open path, for the same reason: a Host
+                  // that predates `native` still understands `launch`.
+                  onLaunch: () => hub("spawn", { agent, cwd: state.cwd, launch: true, native: true }),
                   onCopy: async (reason) => {
                     try {
                       await navigator.clipboard.writeText(result.command);
@@ -4127,7 +4432,19 @@ window.__ModuleLoader__.load({
       );
     }
 
-      return { Overlay, SidebarTab, DeleteDialog, WayDialog, SpawnDialog, PreviewDialog, ConfigDialog, HostsDialog, Bridge };
+      return {
+        Overlay,
+        SidebarTab,
+        DeleteDialog,
+        WayDialog,
+        SpawnDialog,
+        PreviewDialog,
+        ConfigDialog,
+        HostsDialog,
+        FallbackDialog,
+        KillDialog,
+        Bridge,
+      };
     }
 
     /**
@@ -4149,13 +4466,16 @@ window.__ModuleLoader__.load({
      * it has been up, what it has spent, and what it is waiting on.
      */
     function makeLivePanel(t) {
-      function LiveTile({ session, selected, onSelect, onOpen, transcriptCache, onDragState }) {
+      function LiveTile({ session, selected, onSelect, onOpen, onKill, transcriptCache, onDragState }) {
         const { prefetch, onDragStart, onDragEnd } = useSessionDrag({ card: session, transcriptCache, onDragState });
         const pending = session.pending ?? null;
         // A tile is where "what is it costing" belongs next to "what is it doing",
         // but a session with no separate process (an in-app DSH one) has nothing
         // to report, and an empty row would read as zero rather than as "unknown".
         const hasResource = Number.isFinite(session.cpuPercent) || Number.isFinite(session.rssKb);
+        // Nothing to signal without a process of its own, so a session that runs
+        // inside this one never gets a stop control.
+        const stoppable = Number.isInteger(session.pid) && session.pid > 0;
 
         return h(
           "div",
@@ -4185,6 +4505,24 @@ window.__ModuleLoader__.load({
             h("span", { className: "sh-tile-agent" }, session.agentLabel),
             h("span", { className: "sh-spacer" }),
             h("span", { className: "sh-tile-time" }, formatDuration(session.elapsedMs)),
+            // Stopping is one click from the grid for the same reason opening is:
+            // the tile is usually reached for one thing, and the confirmation is
+            // the dialog's job rather than a second click here.
+            stoppable &&
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "sh-icon-btn sh-icon-btn-danger",
+                  title: t("killSession"),
+                  "aria-label": t("killSession"),
+                  onClick: (event) => {
+                    event.stopPropagation();
+                    onKill(session);
+                  },
+                },
+                h(StopIcon),
+              ),
             // Jump straight out of the grid: opening the detail panel first is
             // two clicks for the one thing a tile is usually wanted for.
             h(
@@ -4236,10 +4574,11 @@ window.__ModuleLoader__.load({
         );
       }
 
-      function LiveDetail({ session, onContinue, onOpen, onClose, transcriptCache, onDragState }) {
+      function LiveDetail({ session, onContinue, onOpen, onKill, onClose, transcriptCache, onDragState }) {
         const { prefetch, onDragStart, onDragEnd } = useSessionDrag({ card: session, transcriptCache, onDragState });
         const pending = session.pending ?? null;
         const tokens = session.tokens ?? null;
+        const stoppable = Number.isInteger(session.pid) && session.pid > 0;
 
         const tokensText =
           tokens === null
@@ -4304,6 +4643,18 @@ window.__ModuleLoader__.load({
                 { type: "button", className: "sh-icon-btn", title: openTitle, "aria-label": openTitle, onClick: () => onOpen(session) },
                 h(OpenIcon),
               ),
+              stoppable &&
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "sh-icon-btn sh-icon-btn-danger",
+                    title: t("killSession"),
+                    "aria-label": t("killSession"),
+                    onClick: () => onKill(session),
+                  },
+                  h(StopIcon),
+                ),
               h(
                 "button",
                 { type: "button", className: "sh-icon-btn", title: t("close"), "aria-label": t("close"), onClick: onClose },
@@ -4345,7 +4696,7 @@ window.__ModuleLoader__.load({
         );
       }
 
-      return function LivePanel({ onContinue, onOpen, transcriptCache, onDragState }) {
+      return function LivePanel({ onContinue, onOpen, onKill, transcriptCache, onDragState }) {
         const [state, setState] = React.useState({ running: 0, sessions: [], error: null });
         const [now, setNow] = React.useState(() => Date.now());
         const [reloadAt, setReloadAt] = React.useState(0);
@@ -4421,6 +4772,7 @@ window.__ModuleLoader__.load({
                           session,
                           selected: session.key === selected,
                           onOpen,
+                          onKill,
                           onSelect: () => setSelected((current) => (current === session.key ? null : session.key)),
                           transcriptCache,
                           onDragState,
@@ -4432,6 +4784,7 @@ window.__ModuleLoader__.load({
                         session: detail,
                         onContinue,
                         onOpen,
+                        onKill,
                         onClose: () => setSelected(null),
                         transcriptCache,
                         onDragState,
@@ -4509,7 +4862,7 @@ window.__ModuleLoader__.load({
         }, "dsh-session-hub: workspaces face");
       });
 
-      const { Overlay, SidebarTab, DeleteDialog, WayDialog, SpawnDialog, PreviewDialog, ConfigDialog, HostsDialog, Bridge } =
+      const { Overlay, SidebarTab, DeleteDialog, WayDialog, SpawnDialog, PreviewDialog, ConfigDialog, HostsDialog, FallbackDialog, KillDialog, Bridge } =
         makeHub(ctx, t, faces);
 
       // Frame-wide entry + overlay.
@@ -4558,7 +4911,22 @@ window.__ModuleLoader__.load({
           WayDialog,
         );
 
+        // What happens when cmux refuses, and the stop confirmation. Both are
+        // frame-wide for the same reason the delete dialog is: the Sidebar pane
+        // clips its own overflow, and neither can be clipped.
+        const disposeFallback = ctx.slots.register(
+          { name: "shell.overlay", id: "session-hub-fallback", order: 27, locale: NS },
+          FallbackDialog,
+        );
+
+        const disposeKill = ctx.slots.register(
+          { name: "shell.overlay", id: "session-hub-kill", order: 28, locale: NS },
+          KillDialog,
+        );
+
         return () => {
+          disposeKill();
+          disposeFallback();
           disposeWays();
           disposeHosts();
         };

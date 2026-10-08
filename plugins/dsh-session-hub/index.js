@@ -49,6 +49,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { createRemoteHost, localHost, parseProcesses } from "./host.js";
+import { shq } from "./ssh.js";
 import { startMenubar } from "./menubar.js";
 import { localStore } from "./store.js";
 
@@ -164,6 +165,8 @@ function clearEnvironmentCaches() {
   processCache.hostId = null;
   processCache.value = [];
   processCache.at = 0;
+  cmuxCache.at = 0;
+  cmuxWorkspaceCache.at = 0;
   lastCards = [];
 }
 
@@ -1625,38 +1628,14 @@ function resumeCommandFor(card) {
   if (typeof id !== "string" || id === "") return null;
   return adapterOf(card.agent)?.resumeCommand(id) ?? null;
 }
-async function launchInTerminal(cwd, command, title) {
-  const cli = resolveCmuxCli();
-  if (cli !== null) {
-    const openWorkspace = () =>
-      execFileAsync(
-        cli,
-        ["new-workspace", "--cwd", cwd, "--command", command, "--name", oneLine(title, 40), "--focus", "true"],
-        { timeout: 15000, maxBuffer: 1024 * 1024 },
-      );
-
-    try {
-      await openWorkspace();
-      return { kind: "cmux", command, terminal: "cmux" };
-    } catch {
-      // cmux can only be *told* things while it is running: of its whole command
-      // set only the bare `cmux <path>` form launches the app. So a closed cmux
-      // used to mean every open silently landed in Terminal.app instead. Start
-      // it and try once more before falling back.
-      try {
-        // By bundle id, not by name: `open -a cmux` resolves an app *file*, which
-        // is a different and weaker lookup than the identity the system has.
-        await execFileAsync("open", ["-b", "com.cmuxterm.app"], { timeout: 10000, maxBuffer: 1024 * 1024 });
-        if (await waitForCmuxSocket()) {
-          await openWorkspace();
-          return { kind: "cmux", command, terminal: "cmux" };
-        }
-      } catch {
-        /* Genuinely unavailable — the terminal below is the fallback. */
-      }
-    }
-  }
-
+/**
+ * Open a workspace of Terminal.app running one command.
+ *
+ * The last resort, and no longer an automatic one: a person is asked before a
+ * second terminal appears beside cmux. A `.command` script is written because
+ * Terminal.app takes a file, not a command line.
+ */
+async function launchNativeTerminal(cwd, command, title) {
   const script = join(tmpdir(), `dsh-session-hub-${Date.now()}.command`);
   await writeFile(
     script,
@@ -1670,6 +1649,177 @@ async function launchInTerminal(cwd, command, title) {
   } catch (error) {
     return { kind: "manual", command, terminal: null, reason: String(error?.message ?? error) };
   }
+}
+
+/** One line explaining why a command failed, preferring its own stderr. */
+function execFailure(error) {
+  const stderr = Buffer.isBuffer(error?.stderr) ? error.stderr.toString("utf8") : error?.stderr;
+  const text = typeof stderr === "string" && stderr.trim() !== "" ? stderr : String(error?.message ?? error);
+  return oneLine(text, 240);
+}
+
+/** Run one cmux subcommand. `CMUX_QUIET` keeps its legacy-verb hints off stderr. */
+function cmuxExec(cli, args, timeoutMs = 15000) {
+  return execFileAsync(cli, args, {
+    timeout: timeoutMs,
+    maxBuffer: 1024 * 1024,
+    env: { ...process.env, CMUX_QUIET: "1" },
+  });
+}
+
+/** Whether a cmux control socket exists, i.e. whether cmux is up at all. */
+function cmuxSocketPresent() {
+  for (const candidate of CMUX_SOCKETS) {
+    try {
+      accessSync(candidate.startsWith("/") ? candidate : join(localHome(), candidate), fsConstants.F_OK);
+      return true;
+    } catch {
+      /* Not this one. */
+    }
+  }
+  return false;
+}
+
+/**
+ * Run a cmux command, starting cmux once when it is not up at all.
+ *
+ * cmux can only be *told* things while it is running: of its whole command set
+ * only the bare `cmux <path>` form launches the app. So a closed cmux used to
+ * mean every open silently landed somewhere else; it is started here, by bundle
+ * id, and then waited for on the socket the next command needs.
+ *
+ * The launch is skipped while a socket is already there. A socket that exists
+ * but refuses this process is a *permission* answer — cmux only admits the
+ * processes it started — and launching or focusing the app cannot change it; it
+ * would only raise a window nobody asked for.
+ */
+async function withCmux(cli, run) {
+  let first = null;
+  try {
+    return await run();
+  } catch (error) {
+    first = error;
+  }
+  if (!cmuxSocketPresent()) {
+    try {
+      // By bundle id, not by name: `open -a cmux` resolves an app *file*, which
+      // is a different and weaker lookup than the identity the system has.
+      await execFileAsync("open", ["-b", "com.cmuxterm.app"], { timeout: 10000, maxBuffer: 1024 * 1024 });
+    } catch {
+      throw first;
+    }
+    if (!(await waitForCmuxSocket())) throw first;
+  }
+  try {
+    return await run();
+  } catch (error) {
+    // The retry's answer is the newer one: it is what cmux says once it is up.
+    throw error ?? first;
+  }
+}
+
+/**
+ * cmux's workspace list, cached for the same beat as its session records.
+ *
+ * Matching is done on the *title* because that is the field this plugin
+ * chooses: every workspace it creates is named after the project it belongs to
+ * (`<project>` here, `<machine>@<project>` for another machine). A workspace a
+ * person opened by hand is still matched by its directory when cmux reports
+ * one — and a cmux that will not list anything matches nothing, which is an
+ * answer rather than a failure.
+ */
+const CMUX_WORKSPACE_TTL_MS = 2000;
+const cmuxWorkspaceCache = { at: 0, value: null };
+
+async function listCmuxWorkspaces(force) {
+  const now = Date.now();
+  if (!force && cmuxWorkspaceCache.value !== null && now - cmuxWorkspaceCache.at < CMUX_WORKSPACE_TTL_MS) {
+    return cmuxWorkspaceCache.value;
+  }
+
+  const cli = resolveCmuxCli();
+  const rows = [];
+  if (cli !== null) {
+    try {
+      // `list-workspaces` rather than the newer `workspace list`: the legacy verb
+      // is the one cmux promises to keep working indefinitely, and this plugin
+      // already speaks the legacy `new-workspace` form.
+      const { stdout } = await cmuxExec(cli, ["list-workspaces", "--json"], 8000);
+      for (const row of JSON.parse(stdout)?.workspaces ?? []) {
+        if (row === null || typeof row !== "object") continue;
+        const id = [row.id, row.ref, row.workspace_id, row.workspace_ref].find(
+          (value) => typeof value === "string" && value !== "",
+        );
+        if (id === undefined) continue;
+        const title = [row.title, row.name].find((value) => typeof value === "string") ?? "";
+        const cwd = [row.cwd, row.working_directory, row.workingDirectory, row.directory, row.path].find(
+          (value) => typeof value === "string" && value !== "",
+        );
+        rows.push({ id, title, cwd: cwd ?? null });
+      }
+    } catch {
+      /* Absent, closed, or not permitted by cmux: matching nothing is an answer. */
+    }
+  }
+
+  cmuxWorkspaceCache.value = rows;
+  cmuxWorkspaceCache.at = now;
+  return rows;
+}
+
+/**
+ * The workspace name a card belongs to.
+ *
+ * One workspace per project, not per session: a project's sessions share a
+ * directory, so a second one belongs in a second tab of that workspace rather
+ * than in a workspace of its own. On another machine the name carries the
+ * machine, because two `work_tree_dev`s on two hosts are two projects.
+ */
+function cmuxWorkspaceKey(card, environment) {
+  const project = [
+    card.project,
+    typeof card.cwd === "string" ? basename(card.cwd) : null,
+    card.agentLabel,
+    card.agent,
+  ].find((value) => typeof value === "string" && value !== "");
+  const base = oneLine(project ?? "session", 40);
+  if (environment === null || environment === undefined) return base;
+  return oneLine(`${environment.alias ?? environment.id}@${base}`, 80);
+}
+
+/** Two paths that name the same directory, as far as this can tell cheaply. */
+function samePath(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a === "" || b === "") return false;
+  return a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
+}
+
+/**
+ * The cmux workspace this card's project already has, or null.
+ *
+ * Two answers are merged because neither is complete alone: cmux's *session*
+ * records carry a workspace id for every agent it launched (a shape this plugin
+ * already reads), while the workspace list carries titles for workspaces cmux
+ * never launched an agent in — including the ones this plugin created.
+ */
+async function findCmuxWorkspace(card, environment) {
+  const key = cmuxWorkspaceKey(card, environment);
+  const remote = environment !== null && environment !== undefined;
+
+  for (const row of (await readCmuxSessions(false)).values()) {
+    if (!samePath(row.cwd, card.cwd)) continue;
+    if (typeof row.workspace_id === "string" && row.workspace_id !== "") {
+      return { id: row.workspace_id, title: key, via: "session" };
+    }
+  }
+
+  for (const row of await listCmuxWorkspaces(false)) {
+    if (row.title === key) return { id: row.id, title: row.title, via: "title" };
+    // A remote session's `cwd` is a path on the far side, so a directory match
+    // would compare it against local workspaces — never a match, and not worth
+    // the false positives.
+    if (!remote && samePath(row.cwd, card.cwd)) return { id: row.id, title: row.title, via: "cwd" };
+  }
+  return null;
 }
 
 /** The command that starts a fresh interactive session for each agent. */
@@ -1700,44 +1850,94 @@ async function waitForCmuxSocket(timeoutMs = 15000) {
 }
 
 /**
- * Wake a session in a terminal: focus it when it is already running, otherwise
- * open a new one there.
+ * Wake a session in cmux: focus it when cmux already runs it, otherwise open the
+ * project's workspace there — creating that workspace when it does not exist.
+ *
+ * The identity is the *workspace*, not the session, and on another machine the
+ * name carries the machine (`<alias>@<project>`). `native: true` skips cmux
+ * entirely, and is the only way Terminal.app is opened now: a cmux that refuses
+ * is reported as `cmux-failed` so the caller can ask instead of silently opening
+ * a second terminal beside the one that was asked for.
  *
  * This is a transport, not an intent — every dialect that runs as a command ends
  * up here, which is why it is Host machinery rather than something each adapter
  * repeats.
  *
- * @returns {Promise<object|null>} Null when no resume command is known.
+ * @returns {Promise<object>} Never null: `manual` and `cmux-failed` are answers
+ *   too, and both carry a `reason`.
  */
-async function openInTerminal(card) {
+async function openInTerminal(card, { environment = null, native = false, command = null, cwd = null } = {}) {
+  const line = command ?? card.resumeCommand ?? resumeCommandFor(card);
+  if (line === null) {
+    return { kind: "manual", sessionId: card.sessionId, command: null, reason: "no resume command known" };
+  }
+
+  const start = cwd ?? (typeof card.cwd === "string" && card.cwd !== "" ? card.cwd : localHome());
+  const title = `${card.agentLabel ?? card.agent} · ${card.title ?? ""}`.trim();
+  const key = cmuxWorkspaceKey(card, environment);
   const cli = resolveCmuxCli();
+
+  // No cmux, or the person asked for a native window: Terminal.app is the
+  // transport here rather than a fallback, so nothing is asked.
+  if (cli === null || native) {
+    return { ...(await launchNativeTerminal(start, line, title)), sessionId: card.sessionId };
+  }
 
   // A session cmux is already running gets *focused*, not resumed. Launching a
   // second copy of a live session is the one outcome nobody wants: it either
   // fights over the same store or quietly forks the conversation.
-  if (cli !== null) {
-    const records = await readCmuxSessions(false);
-    const row = records.get(`${card.agent}:${card.sessionId}`);
+  try {
+    const row = (await readCmuxSessions(false)).get(`${card.agent}:${card.sessionId}`);
     const live = row !== undefined && (row.stored_pid_exists === true || pidAlive(row.pid));
     const workspaceId = typeof row?.workspace_id === "string" && row.workspace_id !== "" ? row.workspace_id : null;
     if (live && workspaceId !== null) {
-      try {
-        await execFileAsync(cli, ["select-workspace", "--workspace", workspaceId], { timeout: 15000, maxBuffer: 1024 * 1024 });
-        return { kind: "focus", sessionId: card.sessionId, command: null, terminal: "cmux", workspaceId };
-      } catch {
-        /* Falling through launches a fresh one, which is still better than nothing. */
-      }
+      await withCmux(cli, () => cmuxExec(cli, ["select-workspace", "--workspace", workspaceId]));
+      return { kind: "focus", sessionId: card.sessionId, command: null, terminal: "cmux", workspaceId };
     }
+  } catch {
+    /* Focusing is an optimisation; the launch below is the actual answer. */
   }
 
-  const command = card.resumeCommand ?? resumeCommandFor(card);
-  if (command === null) {
-    return { kind: "manual", sessionId: card.sessionId, command: null, reason: "no resume command known" };
+  // The project's own workspace, when cmux already has one: the resume command
+  // goes into a *new tab* of it, so a second session lands beside the first
+  // instead of in a workspace that looks like a different project. A new tab
+  // rather than `send` into the existing one, because whatever is already
+  // running there must not receive text meant for another agent.
+  try {
+    const existing = await findCmuxWorkspace(card, environment);
+    if (existing !== null) {
+      // The tab must start in the session's own directory; a workspace matched by
+      // title is not guaranteed to have been opened in it.
+      const starts = environment === null ? `cd ${shq(start)} && ${line}` : line;
+      await withCmux(cli, async () => {
+        await cmuxExec(cli, ["select-workspace", "--workspace", existing.id]);
+        await cmuxExec(cli, ["new-surface", "--workspace", existing.id, "--command", starts, "--focus", "true"]);
+      });
+      return { kind: "focus", sessionId: card.sessionId, command: line, terminal: "cmux", workspaceId: existing.id, reused: true };
+    }
+  } catch {
+    /* A workspace that cannot take another tab is no reason not to open one. */
   }
 
-  const cwd = typeof card.cwd === "string" && card.cwd !== "" ? card.cwd : localHome();
-  const launched = await launchInTerminal(cwd, command, `${card.agentLabel} · ${card.title}`);
-  return { ...launched, sessionId: card.sessionId };
+  try {
+    await withCmux(cli, () =>
+      cmuxExec(cli, ["new-workspace", "--cwd", start, "--command", line, "--name", key, "--focus", "true"]),
+    );
+    return { kind: "cmux", sessionId: card.sessionId, command: line, terminal: "cmux", workspaceName: key };
+  } catch (error) {
+    // cmux was the chosen transport and it refused. Saying so — in cmux's own
+    // words — is what lets the client ask *before* opening anything else.
+    return {
+      kind: "cmux-failed",
+      sessionId: card.sessionId,
+      command: line,
+      cwd: start,
+      terminal: null,
+      workspaceName: key,
+      reason: execFailure(error),
+      environment: environment?.id ?? null,
+    };
+  }
 }
 
 /**
@@ -1780,7 +1980,7 @@ async function openOriginal(value, options = {}) {
       continue;
     }
     if (step.kind === "terminal") {
-      const opened = await openInTerminal(card);
+      const opened = await openInTerminal(card, { native: options.native === true });
       if (opened !== null) return opened;
     }
   }
@@ -1794,7 +1994,7 @@ async function openOriginal(value, options = {}) {
  * DSH sessions are started through the client (they belong to the workspace
  * registry, not to a shell), so this handles the command-line agents only.
  */
-async function spawnSession(agent, cwd, { launch = false } = {}) {
+async function spawnSession(agent, cwd, { launch = false, native = false } = {}) {
   const target = adapterOf(agent);
   const command = target?.spawnCommand ?? null;
   if (command === null) {
@@ -1809,21 +2009,34 @@ async function spawnSession(agent, cwd, { launch = false } = {}) {
   const { cwd: start, command: invocation } = machine.invocation(command, { cwd });
   const suffix = machine.kind === "remote" ? ` · ${machine.label}` : "";
   const label = `${target.label} · ${basename(cwd)}${suffix}`;
+  const environment = machine.kind === "remote" ? activeRemote() : null;
 
   // Same contract as `open`: on another machine the command goes back to the
   // client, which types it into this window's terminal tab; `launch: true` opens
   // a window instead, for a build whose terminal tab cannot be driven.
-  if (machine.kind === "remote" && !launch) {
+  if (machine.kind === "remote" && !launch && !native) {
     return { ok: true, agent, cwd, command: invocation, cwd_start: start, remote: machine.id, label, kind: "terminal-command" };
   }
 
-  const launched = await launchInTerminal(start, invocation, label);
+  // A new session has no record of its own yet, so the card here is only what a
+  // workspace name and a window title are built from — its identity is the
+  // *project*, which is what makes a second session land in the same workspace.
+  const pseudoCard = {
+    agent,
+    agentLabel: target.label,
+    title: basename(cwd),
+    project: basename(cwd),
+    sessionId: null,
+    cwd,
+  };
+  const launched = await openInTerminal(pseudoCard, { environment, native, command: invocation, cwd: start });
   return {
     ok: true,
     agent,
     cwd,
+    label,
     command: invocation,
-    ...(machine.kind === "remote" ? { remote: machine.id } : {}),
+    ...(environment !== null ? { remote: environment.id } : {}),
     ...launched,
   };
 }
@@ -1984,12 +2197,18 @@ function activeRemote() {
 /**
  * Open a session that lives on another machine.
  *
- * The desktop deep links and the cmux focus path are deliberately skipped: both
- * are about apps running *here*, and feeding a remote session's id to a local
- * deep link opens the wrong thing or nothing at all. A terminal running `ssh -t`
- * is the one transport that means the same thing on both sides.
+ * The desktop deep links are deliberately skipped: those are about apps running
+ * *here*, and feeding a remote session's id to a local deep link opens the wrong
+ * thing or nothing at all. What does mean the same thing on both sides is a
+ * terminal carrying `ssh -t`, and that terminal now belongs to a cmux workspace
+ * named for the machine and the project (`<alias>@<project>`) — the same
+ * workspace-first answer as a local session, so a second session on that
+ * machine lands in the same workspace rather than a new one.
+ *
+ * `native: true` is the person's answer to a cmux that refused, and the only
+ * path here that opens a Terminal.app window.
  */
-async function openOnRemote(card, adapter, environment, { launch = false } = {}) {
+async function openOnRemote(card, adapter, environment, { launch = false, native = false, tab = false } = {}) {
   if (adapter?.clientOwned === true) {
     return {
       kind: "manual",
@@ -2016,17 +2235,11 @@ async function openOnRemote(card, adapter, environment, { launch = false } = {})
   // command, because the session's `cwd` is a path on the far side.
   const { cwd, command: invocation } = host().invocation(command, { cwd: card.cwd });
 
-  /**
-   * Hand the command back instead of opening a window, unless asked to open one.
-   *
-   * A remote session is best opened in this window's **own terminal tab** — the
-   * one the person already has, rather than a new cmux workspace or Terminal.app
-   * window. But typing into that tab is the *client's* job: the tab and the
-   * terminal view live in the browser. So the default answer is the command, and
-   * `launch: true` is the fallback for a build whose Sidebar terminal cannot be
-   * driven.
-   */
-  if (!launch) {
+  // `tab: true` hands the command back for a build whose Sidebar terminal is the
+  // only window that can be driven. It is no longer the default: a remote open
+  // goes through cmux like every other one, and this path is reached only when
+  // the caller explicitly asks for it (or answers the failure prompt with it).
+  if (tab && !launch && !native) {
     return {
       kind: "terminal-command",
       sessionId: card.sessionId,
@@ -2037,8 +2250,8 @@ async function openOnRemote(card, adapter, environment, { launch = false } = {})
     };
   }
 
-  const launched = await launchInTerminal(cwd, invocation, `${card.agentLabel} · ${card.title} · ${environment.label}`);
-  return { ...launched, sessionId: card.sessionId, remote: environment.id };
+  const launched = await openInTerminal(card, { environment, native, command: invocation, cwd });
+  return { ...launched, remote: environment.id };
 }
 
 /**
@@ -2253,6 +2466,7 @@ const STORE_OPS = new Set([
   "reference",
   "delete",
   "delete-many",
+  "kill",
   "config",
 ]);
 
@@ -2370,7 +2584,7 @@ const HOST_SERVICES = {
   writeEnvironmentState,
 };
 
-const OPS = ["list", "status", "preview", "pin", "transcript", "messages", "models", "vscode", "continue", "reference", "open", "spawn", "delete", "delete-many"];
+const OPS = ["list", "status", "preview", "pin", "transcript", "messages", "models", "vscode", "continue", "reference", "open", "spawn", "delete", "delete-many", "kill"];
 
 async function dispatch(payload, ctx) {
   const op = typeof payload?.op === "string" ? payload.op : "list";
@@ -2568,6 +2782,63 @@ async function dispatch(payload, ctx) {
     // One write for the whole batch, not one per session.
     await prunePins(removed);
     return { ok: true, requested: keys.length, deleted, skipped, failures };
+  }
+
+  /**
+   * End a running session's agent process.
+   *
+   * A running session is the one thing the panel can *stop* rather than open,
+   * and the guard is the mirror image of delete's: delete refuses a live session
+   * because its log is still being written, while this refuses one that is not
+   * running, because there is nothing to signal. Only `SIGTERM` is sent — the
+   * agent gets to flush its store and run its own shutdown, which is exactly the
+   * window a `SIGKILL` would take away.
+   *
+   * The pid comes from the process table of the *active* machine, and the signal
+   * goes through the same host, so a remote session is signalled over there and
+   * never against a local pid that merely has the same number.
+   */
+  if (op === "kill") {
+    const key = typeof payload?.key === "string" ? payload.key : "";
+    if (key === "") return { ok: false, error: "kill needs a key" };
+
+    let card = lastCards.find((entry) => entry.key === key);
+    if (card === undefined) {
+      const value = await fullValueByKey(key);
+      if (value === null || value === undefined) return { ok: false, error: "unknown session key" };
+      card = value.card;
+    }
+
+    await refreshLive(ctx, [card], true);
+
+    const pid = [card.live?.pid, card.process?.pid].find((value) => Number.isInteger(value) && value > 0) ?? null;
+    if (card.running !== true || pid === null) {
+      return {
+        ok: false,
+        code: "not-running",
+        error: `${card.agentLabel} is not running as its own process, so there is nothing to stop`,
+      };
+    }
+
+    const machine = host();
+    const { code, stderr } = await machine.exec(`kill -TERM ${pid}`, { timeoutMs: 8000, maxBuffer: 1024 * 1024 });
+    if (code !== 0) {
+      return { ok: false, pid, error: oneLine(stderr, 200) || `kill exited ${code}` };
+    }
+
+    // The next poll must read the process table again rather than replay the
+    // answer that still contains the pid just signalled.
+    processCache.at = 0;
+    cmuxCache.at = 0;
+    return {
+      ok: true,
+      key,
+      pid,
+      agent: card.agent,
+      agentLabel: card.agentLabel,
+      sessionId: card.sessionId,
+      environment: machine.kind === "remote" ? machine.id : null,
+    };
   }
 
   /**
@@ -2792,7 +3063,7 @@ async function dispatch(payload, ctx) {
             : `a ${target.label} session is started by the client`,
       };
     }
-    return await spawnSession(agent, cwd, { launch: payload?.launch === true });
+    return await spawnSession(agent, cwd, { launch: payload?.launch === true, native: payload?.native === true });
   }
 
   if (op === "transcript" || op === "continue" || op === "open") {
@@ -2810,7 +3081,15 @@ async function dispatch(payload, ctx) {
         ...(await materialize(value, payload?.destDir, payload?.currentSessionId)),
       };
     }
-    return { ok: true, ...(await openOriginal(value, { launch: payload?.launch === true, via: payload?.via })) };
+    return {
+      ok: true,
+      ...(await openOriginal(value, {
+        launch: payload?.launch === true,
+        native: payload?.native === true,
+        tab: payload?.tab === true,
+        via: payload?.via,
+      })),
+    };
   }
 
   // A stale Host is the failure this reports most often, so the message names

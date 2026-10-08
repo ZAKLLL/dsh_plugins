@@ -364,6 +364,28 @@ const stubFetch = async (url, init) => {
       });
     }
     if (payload.op === "open") openCalls.push(payload);
+    // A stop is answered here so the assertion is about what was asked without
+    // this machine's process table being involved at all.
+    if (payload.op === "kill") {
+      killCalls.push(payload);
+      return Response.json({ ok: true, key: payload.key, pid: 4242, agent: "claude", agentLabel: "Claude Code" });
+    }
+    // A native answer is answered here too, so the assertion can be about what
+    // was *asked* without this machine's Terminal.app actually opening.
+    if (payload.op === "open" && payload.native === true) {
+      return Response.json({ ok: true, kind: "terminal", terminal: "Terminal", command: "native", sessionId: "s" });
+    }
+    if (payload.op === "open" && answerOpenAsCmxFailed !== null) {
+      return Response.json({
+        ok: true,
+        kind: "cmux-failed",
+        reason: answerOpenAsCmxFailed,
+        command: answerOpenAsCommand ?? "claude --resume abc",
+        cwd: "/tmp",
+        sessionId: "s",
+        environment: "fake",
+      });
+    }
     if (payload.op === "open" && answerOpenAsCommand !== null && payload.launch !== true) {
       return Response.json({ ok: true, kind: "terminal-command", command: answerOpenAsCommand, cwd: "/tmp", sessionId: "s" });
     }
@@ -478,6 +500,10 @@ const terminalFaces = {
 
 /** When set, `open` answers with a command for the terminal instead of acting. */
 let answerOpenAsCommand = null;
+/** When set, `open` answers the way cmux does when it refuses, with this reason. */
+let answerOpenAsCmxFailed = null;
+/** Every `kill` op the client sent, in order. */
+const killCalls = [];
 
 function makeContext() {
   const ctx = {
@@ -519,6 +545,8 @@ const expected = [
   "shell.overlay#session-hub-config",
   "shell.overlay#session-hub-hosts",
   "shell.overlay#session-hub-ways",
+  "shell.overlay#session-hub-fallback",
+  "shell.overlay#session-hub-kill",
   "conversation.composer.dock#session-hub-bridge",
   "sidebar.right.pane.tab#dsh-session-hub",
   "sidebar.right.pane.tab.title#dsh-session-hub",
@@ -540,6 +568,8 @@ const Spawn = registered.get("shell.overlay#session-hub-spawn");
 const Preview = registered.get("shell.overlay#session-hub-preview");
 const Config = registered.get("shell.overlay#session-hub-config");
 const Hosts = registered.get("shell.overlay#session-hub-hosts");
+const Fallback = registered.get("shell.overlay#session-hub-fallback");
+const Kill = registered.get("shell.overlay#session-hub-kill");
 const Bridge = registered.get("conversation.composer.dock#session-hub-bridge");
 assert.equal(typeof SidebarTab, "function");
 assert.equal(typeof TabTitle, "function");
@@ -549,6 +579,8 @@ assert.equal(typeof Spawn, "function");
 assert.equal(typeof Preview, "function");
 assert.equal(typeof Config, "function");
 assert.equal(typeof Hosts, "function");
+assert.equal(typeof Fallback, "function");
+assert.equal(typeof Kill, "function");
 assert.equal(typeof Bridge, "function");
 
 // The bridge and the confirm dialog are legitimately null-rendering here.
@@ -557,6 +589,8 @@ assert.equal(render(Spawn, {}).tree, null, "no pending project means no spawn di
 assert.equal(render(Preview, {}).tree, null, "no selected session means no reader");
 assert.equal(render(Config, {}).tree, null, "the config editor is closed by default");
 assert.equal(render(Hosts, {}).tree, null, "the machine manager is closed by default");
+assert.equal(render(Fallback, {}).tree, null, "no cmux refusal means no fallback prompt");
+assert.equal(render(Kill, {}).tree, null, "nothing to stop means no confirmation");
 assert.equal(render(Bridge, { sessionId: "s", inputActions: null }).tree, null, "the bridge renders nothing");
 // `Overlay` is gated on its store, which starts closed.
 assert.equal(render(Overlay, {}).tree, null, "the overlay is closed by default");
@@ -778,16 +812,30 @@ assert.ok(
 
 // The detail panel is what a click opens; the selection is seeded above.
 // A tile jumps straight out, so the grid answers "where is it" without a detour
-// through the detail panel — and that click must not also select the tile.
+// through the detail panel — and that click must not also select the tile. The
+// session with a process of its own also offers the stop control there.
 const tileButtons = flatten(tiles[0]).filter((node) => node.type === "button");
-assert.equal(tileButtons.length, 1, "a tile must offer a quick jump");
+assert.equal(tileButtons.length, 2, "a live tile must offer a quick jump and, with a pid, a stop");
+const jump = tileButtons.find((node) => !/sh-icon-btn-danger/.test(node.props.className));
+assert.ok(jump !== undefined, "the tile must keep its quick jump");
 assert.ok(
-  typeof tileButtons[0].props.title === "string" && tileButtons[0].props.title !== "",
+  typeof jump.props.title === "string" && jump.props.title !== "",
   "the jump needs a tooltip, because the same icon means focus or resume",
 );
+const stop = tileButtons.find((node) => /sh-icon-btn-danger/.test(node.props.className));
+assert.ok(stop !== undefined, "a session with its own process must be stoppable from the tile");
+assert.equal(stop.props.title, "killSession", "the stop control must say what it does");
+assert.equal(
+  flatten(tiles[1]).filter((node) => node.type === "button").length,
+  1,
+  "a session with no process of its own must offer no stop control",
+);
 let jumpStopped = false;
-tileButtons[0].props.onClick({ stopPropagation: () => { jumpStopped = true; } });
+jump.props.onClick({ stopPropagation: () => { jumpStopped = true; } });
 assert.equal(jumpStopped, true, "the jump must not also toggle the tile selection");
+let stopStopped = false;
+stop.props.onClick({ stopPropagation: () => { stopStopped = true; } });
+assert.equal(stopStopped, true, "the stop control must not also toggle the tile selection");
 
 const detail = hostElements(live.tree, "sh-lp-card");
 assert.equal(detail.length, 1, "selecting a tile must render its detail panel");
@@ -796,7 +844,7 @@ assert.equal(detail[0].props.draggable, true, "the detail panel must drag too");
 const liveActions = hostElements(live.tree, "sh-lp-actions");
 assert.equal(liveActions.length, 1, "the detail panel must carry its own action cluster");
 const liveButtons = flatten(liveActions[0]).filter((node) => node.type === "button");
-assert.equal(liveButtons.length, 3, "the detail panel must offer continue, resume and close");
+assert.equal(liveButtons.length, 4, "the detail panel must offer continue, resume, stop and close");
 for (const button of liveButtons) assert.equal(typeof button.props.title, "string", "each action needs a tooltip");
 
 // Every fact the detail panel exists for must actually be on it.
@@ -834,6 +882,44 @@ assert.ok(
   "the directory must be rendered as a path, not prose",
 );
 console.log(`live: 2 tiles, 1 detail panel, ${liveButtons.length} actions, drag enabled, CPU/memory shown, source stated`);
+
+/* ------------------------------------------------------------------ *
+ * Stopping a running agent
+ * ------------------------------------------------------------------ */
+
+/**
+ * The live view's other verb: `SIGTERM` to the process the tile is about.
+ *
+ * The confirmation is the point — a kill is not undoable — so the assertions are
+ * that the stop control opens a dialog carrying the pid and the agent's name,
+ * that *nothing* is signalled before the confirmation, and that confirming asks
+ * the Host for exactly this session's key.
+ */
+assert.equal(killCalls.length, 0, "opening a tile must not signal anything");
+stop.props.onClick({ stopPropagation: () => {} });
+const stopPrompt = render(Kill, {});
+for (const effect of stopPrompt.effects) {
+  const cleanup = effect();
+  if (typeof cleanup === "function") cleanups.push(cleanup);
+}
+assert.ok(stopPrompt.tree !== null, "the stop control must open a confirmation");
+assert.ok(
+  textOf(stopPrompt.tree).includes(FAKE_LIVE.title),
+  `the confirmation must name the session it stops: ${textOf(stopPrompt.tree)}`,
+);
+assert.ok(
+  textOf(stopPrompt.tree).includes("killBody"),
+  "the confirmation must say what signal it sends and to which process",
+);
+assert.equal(killCalls.length, 0, "a rendered confirmation must not have signalled anything yet");
+
+const confirmStop = flatten(stopPrompt.tree).find((node) => node.type === "button" && textOf(node) === "killAction");
+assert.ok(confirmStop !== undefined, "the confirmation must offer the stop itself");
+confirmStop.props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 250));
+assert.equal(killCalls.length, 1, "confirming must ask the Host once");
+assert.equal(killCalls[0].key, FAKE_LIVE.key, "and it must ask for the session whose tile was clicked");
+console.log("live/stop: the pid's session is named, nothing is signalled before the confirmation, and the Host is asked once");
 
 // ---- the reader -----------------------------------------------------
 // The payload is synthetic (see FAKE_MESSAGES), so the assertions below describe
@@ -1475,23 +1561,22 @@ answerAsRemote = false;
 console.log("environment: dialling is not failure, and failure is not dialling");
 
 /* ------------------------------------------------------------------ *
- * A remote session is typed into this window's own terminal
+ * The command a Host hands back for this window's terminal
  * ------------------------------------------------------------------ */
 
 /**
- * The one-click path for another machine: the Host hands back the command (it
- * cannot type into a browser tab) and the client puts it into the Sidebar's
- * built-in terminal — the tab the person already has, rather than a new cmux
- * workspace or a Terminal.app window.
+ * A command the Host hands back for this window's own terminal.
  *
- * The timing here is the part that cannot be reasoned about from the source:
- * `view.write()` is a SILENT no-op until the terminal is mounted and writable,
- * so the client polls, and a test that skipped the poll would pass while the
- * real thing did nothing.
+ * That is no longer the panel's default — a remote open goes through cmux like
+ * every other one — but the Host may still answer this way (a build whose
+ * Sidebar terminal is the only drivable window), and the timing here is the part
+ * that cannot be reasoned about from the source: `view.write()` is a SILENT
+ * no-op until the terminal is mounted and writable, so the client polls, and a
+ * test that skipped the poll would pass while the real thing did nothing.
  */
 answerOpenAsCommand = `ssh -t 'pro14uu' 'exec "$SHELL" -lic "exec claude --resume abc"'`;
 // Through the picker, the way a person gets there: the row's open control asks
-// which way, and "in the window's terminal" is the answer a remote one takes.
+// which way, and the tab is the answer for a Host that hands the command back.
 const terminalWay = await pickDshWay();
 assert.ok(terminalWay.terminal !== undefined, "the DSH row must still offer an open control");
 terminalWay.terminal.props.onClick();
@@ -1502,7 +1587,76 @@ assert.equal(terminalCalls.opened[0].kind, "terminal", "and it must be the built
 assert.equal(terminalCalls.written.length, 1, "the command must be typed, not just copied");
 assert.equal(terminalCalls.written[0], `${answerOpenAsCommand}\n`, "with a newline, so the shell runs it");
 answerOpenAsCommand = null;
-console.log("terminal: a remote open is typed into this window's terminal tab");
+console.log("terminal: a command handed back for this window is typed into its terminal tab");
+
+/* ------------------------------------------------------------------ *
+ * cmux refused: nothing else opens until the person says so
+ * ------------------------------------------------------------------ */
+
+/**
+ * The panel prefers cmux, and when cmux says no, opening Terminal.app anyway is
+ * exactly the second window that must not appear. What appears instead is a
+ * prompt carrying cmux's own words, and its answers are the two transport
+ * fallbacks: type it into this window's terminal, or ask the Host for a native
+ * window. Both are asserted here because the alternative — a silent fallback —
+ * is indistinguishable from "cmux worked".
+ */
+answerOpenAsCmxFailed = "访问被拒绝 - 只有在 cmux 内启动的进程才能连接";
+// On another machine even a DSH session is the Host's to open, so the environment
+// is answered as remote here — the same branch the panel takes for real.
+answerAsRemote = true;
+let refusalTree = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+for (const effect of refusalTree.effects) {
+  const cleanup = effect();
+  if (typeof cleanup === "function") cleanups.push(cleanup);
+}
+await new Promise((resolve) => setTimeout(resolve, 250));
+
+const refusedWay = await pickDshWay();
+refusedWay.terminal.props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 250));
+
+let refused = render(Fallback, {});
+assert.ok(refused.tree !== null, "a cmux refusal must open the fallback prompt");
+assert.ok(
+  textOf(refused.tree).includes("访问被拒绝"),
+  `the prompt must quote cmux rather than paraphrase it: ${textOf(refused.tree)}`,
+);
+// The panel asked for cmux; nothing may have been launched behind the prompt.
+assert.equal(
+  terminalCalls.opened.length,
+  1,
+  "a refusal must not open anything by itself — the terminal tab count must not move",
+);
+
+// "Type it into this window's terminal" is the remote-specific rung, and it is
+// the same polled write the Host-driven path uses. The tab from the section above
+// is closed first, because the client tells a *new* tab apart by snapshotting the
+// open ones — a second run against the same tab would look like "it never
+// appeared", which is the stub being right and the assertion being unfair.
+openTerminalTabs = [];
+const tabChoice = flatten(refused.tree).find((node) => node.type === "button" && textOf(node) === "typeInTab");
+assert.ok(tabChoice !== undefined, "a remote refusal must offer this window's terminal");
+tabChoice.props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 400));
+assert.equal(terminalCalls.written.length, 2, "the fallback must type the command, not copy it");
+assert.equal(terminalCalls.written[1], "claude --resume abc\n", "with the command the Host supplied");
+assert.equal(render(Fallback, {}).tree, null, "a fallback that worked must close the prompt");
+
+// And the other answer asks the Host for a native window, which is a *different*
+// request: `native: true` is what skips cmux rather than retrying it.
+const refusedAgain = await pickDshWay();
+refusedAgain.terminal.props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 250));
+refused = render(Fallback, {});
+const nativeChoice = flatten(refused.tree).find((node) => node.type === "button" && textOf(node) === "useNative");
+assert.ok(nativeChoice !== undefined, "the refusal must offer a native terminal");
+nativeChoice.props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 250));
+assert.equal(openCalls.at(-1)?.native, true, "answering with Terminal.app must ask the Host for a native window");
+answerOpenAsCmxFailed = null;
+answerAsRemote = false;
+console.log("cmux refusal: nothing opens until the person picks a transport, and both fallbacks are reachable");
 
 /* ------------------------------------------------------------------ *
  * The machine manager

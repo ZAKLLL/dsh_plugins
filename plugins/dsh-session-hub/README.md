@@ -4,8 +4,8 @@
 
 - **拖进输入框**：把那个会话的完整历史作为文件交给当前 agent，让它自己解析、接着推进。
 - **「在此续接」**：把历史物化到当前工作区，并把引用写进当前草稿（等价、更省事的路径）。
-- **「在 cmux 继续」/「在 DSH 打开」**：非 DSH 会话用 `cmux new-workspace` 按它自己的 resume 命令唤起；DSH 会话直接在 DSH 里打开。
-- **按项目分组、可收起**；**运行中的会话有实时绿点**。
+- **「在 cmux 继续」/「在 DSH 打开」**：优先定位 cmux 里已有的位置——cmux 正在跑这个会话就聚焦它，这个项目已有 workspace 就往那个 workspace 加一个 tab，都没有才按它自己的 resume 命令新建 workspace（远端用 `<别名>@<项目>` 命名）；DSH 会话直接在 DSH 里打开。cmux 拒绝时**不偷偷开第二个终端**，而是问一句。
+- **按项目分组、可收起**；**运行中的会话有实时绿点**，并且可以直接**停掉**它（`SIGTERM` 到那个 pid，本机与远端同一套）。
 - **配置文件**：每个 agent 自己的配置（`settings.json` / `config.toml` / `.credentials.yaml` …）就地读、就地改，本机和远端同一套。
 - **macOS 菜单栏**：面板不开也能一眼看到运行中的会话数和每个会话的 CPU / 内存；点一条会话直接弹出快速回复窗（转录 + 输入框 + 待决定的选项），并可以从菜单栏切环境。
 
@@ -400,23 +400,26 @@ environments.js   # 有哪些环境、探活、记住选了哪个、以及用户
 { cwd: "/Users/zakl", command: `ssh -t 'pro14uu' 'exec "$SHELL" -lic "cd … && exec codex resume <id>"'` }
 ```
 
-开窗口本身仍然在 `index.js`（`launchInTerminal`），因为它是这条链上**唯一不可能远端**的一环。
+开窗口本身仍然在 `index.js`（`launchNativeTerminal`），因为它是这条链上**唯一不可能远端**的一环。
 
 `invocation()` 里两件事都必须发生在对面，而且都曾经是「照直觉写就会错」的坑：**`cd`**（会话记录的 `cwd` 是对面的路径，在本机拿它跑 resume，要么失败，要么更糟——成功进了一个恰好同名的本地目录）和**登录 shell**（`claude` 在 `~/.bun/bin`，只有交互式 rc 会把它放进 `PATH`；非交互式 shell 里它是 "command not found"，读起来像「那台机器没装这个 agent」）。
 
-## 远端不能慢：三次测量改掉的三件事
+## 远端不能慢：量出来再改的几件事
 
-第一版在真机上跑一次 list：**冷 47 秒，热 17 秒**。三个独立的浪费，每个都量过：
+第一版在真机上跑一次 list：**冷 47 秒，热 17 秒**。几个独立的浪费，每个都量过（最后一条是后加的：不是「第一次访问」，而是「再来一次」）：
 
 | 改什么 | 之前 | 之后 | 为什么 |
 | --- | --- | --- | --- |
-| **ssh 连接复用**（`ControlMaster` + `%C` + `ControlPersist=60`） | 1.34s / 次 | **0.24s / 次** | 每次 `ssh` 都重新握手 + 认证。一次扫描要问二十几个问题，这一项就是 47 秒里的绝大部分 |
+| **ssh 连接复用**（`ControlMaster` + `%C` + `ControlPersist=300` + `ServerAliveInterval=15`） | 1.34s / 次 | **0.24s / 次** | 每次 `ssh` 都重新握手 + 认证。一次扫描要问二十几个问题，这一项就是 47 秒里的绝大部分 |
 | **一次扫描的 stat 只取一次** | 每张卡一次 ssh `stat` | 0 次 | 批量 `statMany` 已经取回了整批，之后再逐卡问一遍等于把它扔掉 |
 | **六个源并发取** | 顺序 6 次 `find` | 一波 | 它们本来就互不依赖。`mapLimit` 保持面板里 agent 的顺序，并让一个坏掉的存储变成「少一个源」而不是「整次扫描失败」 |
+| **每台机器自己一套路径缓存，切换时换、而不是丢** | 回到刚离开的机器 = 重新读它的每一个文件 | 只重扫一次批量 `stat`，没变的文件不重读 | 缓存按绝对路径做键，所以**不能共用**——两台 Mac 都有 `/Users/zakl/.claude/…`，串了就正是「把本机会话显示成那台的」；但**丢掉**是切换里最贵的一半。`test/remote.mjs` 用假 ssh 数了两次访问的调用次数 |
 
 实测（对 `215`，18 条会话）：**冷 47.3s → 5.3s，热 16.9s → 2.0s**；本机热扫描 1.6s。剩下的差距就是两台机器之间的距离。
 
 > 连接复用放在 `ssh.js`，因为那是**唯一**一个所有 ssh 调用都经过的地方。socket 用 `%C`（ssh 自己算的 local/remote/port/user 哈希），放在 `/tmp` 而不是 `~/.ssh`——这个插件没有理由往用户自己打理的目录里塞文件。
+>
+> `ControlPersist` 从 60 秒放宽到 **300 秒**，因为切换器最常见的走法是「机器 A → 机器 B → 回到 A」：过了一分钟才回来，每次都要重新握手。放宽之后必须配一个心跳（`ServerAliveInterval=15` + `ServerAliveCountMax=3`），否则一段随网络变化死掉的连接会作为 socket **继续「活着」**，下一次调用要一直挂到操作系统自己发现为止——45 秒内由 master 发现并回落到新连接，这才是当初那条短 persist 想达到的效果。
 
 ## 远端也有绿点：liveness 真的过去了
 
@@ -436,7 +439,13 @@ for (const row of await host().processes()) { … }   // 本机 ps / 远端 ssh 
 
 ### 「打开」在远端是什么意思
 
-为什么远端的默认不是「开一个终端窗口」而是「用你自己的终端 tab」：远端会话本来就只是一条 `ssh -t`，而侧栏那个 tab 是你已经在用的 shell——新开 cmux 工作区或 Terminal.app 窗口反而把上下文打散了。要做到这点，宿主**不能**自己开窗口：tab 和终端视图都活在浏览器里，所以 `open` / `spawn` 在远端默认**把命令交回去**（`kind: "terminal-command"`），由客户端去输。`launch: true` 是同一批 op 的退路，用来让宿主开窗口。
+远端**不再**是「把命令打回客户端」优先，而是和本机一样的 **cmux 优先**，只是工作区的名字带着机器：`<别名>@<项目>`（例如 `215@work_tree_dev`）。理由是两个 `work_tree_dev` 在两家机器上是两个项目，工作区名必须自己说清是哪一家。
+
+远端会话本来就只是一条 `ssh -t`，所以「开一个窗口」在这边表现为：**在本机把这条 ssh 命令放进一个 cmux 工作区**——工作区是这里的，命令是对面的。工作区的选择顺序和本机完全一样（见「cmux 的四个台阶」），`--cwd` 用本机 home 而不是对面的路径。
+
+**这个窗口里自己的终端 tab 仍在，但降成了退路**：cmux 拒绝时（例如「只有在 cmux 内启动的进程才能连接」），客户端弹一个提示，把 cmux 的原话摆出来，让人自己选——输进这个窗口的终端 tab，还是用 Terminal.app 开一个。绝不再**默认**同时唤起第二个终端，那正是「我不要它顺手开一个普通终端」要避免的。
+
+宿主的 `open` / `spawn` 仍然支持**把命令交回去**（`kind: "terminal-command"`，`tab: true`），因为 tab 和终端视图都活在浏览器里，宿主自己输不进去；这条链作为退路的第一级保留。
 
 那条链最容易错的是**时序，而且它不报错**：`view.write()` 在视图挂载、attach、变成可写之前是**静默 no-op**——输入没有 attachment 可去。所以客户端会轮询到可写为止，超时就诚实地说出来，退回复制。渲染测试真的点了这个按钮：断言 `openTabFromTarget("terminal", …)` 被调用一次、并且 `write("ssh -t …\n")` 拿到的是带换行的整条命令。
 
@@ -445,10 +454,11 @@ adapter 只说**用什么命令续接它的方言**；「打开」这个动作�
 
 | | 本机 | 远端 |
 | --- | --- | --- |
-| 终端 | 直接跑 `codex resume <id>`，在本机开 cmux / Terminal | **打回给客户端**，让它输进这个窗口**自己的终端 tab**（`openTabFromTarget("terminal")` → 轮询到可写 → `write`）；输入不进去才让宿主开 cmux / Terminal，最后才退回复制 |
-| 新建会话 | 在项目目录里跑 `codex` | 同理，`cd` 到**对面**的项目目录 |
-| 桌面深链 / cmux 聚焦 | 走 adapter 的 `openPlan` | **跳过** —— 两者都是「跑在**这里**的 app」，把远端 session id 喂给本地深链只会打开错的、或者什么都不打开 |
+| 终端 | 直接跑 `codex resume <id>`，放进这个项目的 cmux 工作区 | **同样是 cmux 工作区**，名字是 `<别名>@<项目>`，窗口里跑一整条 `ssh -t` |
+| 新建会话 | 在项目目录里跑 `codex` | 同理，`cd` 到**对面**的项目目录（`cd` 在 ssh 参数里面） |
+| 桌面深链 | 走 adapter 的 `openPlan` | **跳过** —— 那是「跑在**这里**的 app」，把远端 session id 喂给本地深链只会打开错的、或者什么都不打开 |
 | DSH 会话 | 交给本机的工作区注册表 | **拒绝**，并说明它属于对面那台机器自己的 DSH |
+| cmux 拒绝时 | 弹提示：输进窗口的终端 tab / Terminal.app | 同左（tab 那一项只在远端有意义，本机没有可用的远端命令） |
 
 两件事必须发生在对面，而且都曾经是「照直觉写就会错」的坑：
 
@@ -674,7 +684,7 @@ configFiles: () => [
 | Agent | 怎么启动 | 为什么这样 |
 | --- | --- | --- |
 | **DSH** | 客户端走 DSH 自己的工作区注册表：按路径找已有工作区（没有才 `workspaces.create({ path })`），然后 `uiWorkspace.openWorkspace(workspaceId)` | DSH 会话属于工作区注册表，不属于某个 shell。`openWorkspace` 是 DSH 原生的「新会话」语义——**它自己会复用该工作区里已有的空白会话，或新建一个**——所以这里不用自己拼 |
-| Claude / Codex / Gemini / pi / opencode | 宿主在**该目录**下用 `cmux new-workspace --cwd … --command <agent>` 起一个 | 这些 agent 就是命令行程序；cmux 不可用时退 Terminal.app，再不行把命令复制到剪贴板 |
+| Claude / Codex / Gemini / pi / opencode | 宿主在**该目录**下用 `cmux new-workspace --cwd … --command <agent> --name <项目>` 起一个 | 这些 agent 就是命令行程序；cmux 拒绝时**不偷偷退 Terminal.app**，而是把 cmux 的原话交给客户端弹提示（输进窗口的终端 tab / Terminal.app），再不行才是剪贴板 |
 
 **为什么 DSH 不走同一条路**：它没有命令行入口，会话是由工作区创建的。把两者混成一个「spawn」概念会在任一侧失真——所以 `spawn` 这个宿主操作**明确拒绝 DSH**，由客户端自己处理。
 
@@ -774,6 +784,18 @@ Codex 的索引是**先写临时文件再 rename** 重写的，写到一半被�
 面板打开时每 3 秒轮询一个**只读实时状态**的轻量操作：不重扫目录、不重新解析，只在已经解析好的卡片上重算存活状态。可以点「只看运行中」过滤。
 
 **实测**：你新开的那个 `claude --resume 7d5d2d45-…`（cmux 里没有它的任何记录）现在被进程表识别为 `source: "process"`，并正确挂到了它的会话上。
+
+### 停掉一个正在跑的 agent
+
+实时那一格（以及展开后的详情页脚）有一个**停止按钮**（红色的方框），**只在这个会话有独立进程时出现**：判据就是刚刚那句 `pid` 存在且为正——DSH 进程内的会话没有自己的 pid，所以它**没有**停止按钮，而不是给一个点了没反应的按钮。
+
+点它是 `kill` op：先 `refreshLive(force)` 再取 `card.live?.pid ?? card.process?.pid`，**不是**为运行中的会话就返回 `code: "not-running"`（和删除那三条护栏同一种态度：动作不可逆，就先确认对象还在）。真的动手时只发 **`SIGTERM`**，让它有机会把 store 冲干净——不发 `SIGKILL`：把正在写的 jsonl 打断，比多等它两秒糟得多。
+
+客户端在发之前弹一个确认框（**这件事不可撤销**），里面写明是哪个 agent、哪条会话、哪个 pid；确认后 `processCache.at = 0; cmuxCache.at = 0;`，所以下一次 3 秒轮询不会还报「正在跑」——否则按钮看起来像没生效。
+
+远端是**同一套 op**：`kill` 通过 `host().exec()` 走那条 ssh，杀的是**对面**的 pid。这就是为什么 `kill` 和删除一样，必须由宿主执行而不是客户端——客户端手上只有一个它看不见的进程号。
+
+`test/kill.mjs` 把假 agent（一个真进程）杀掉并等它退出，同时验证两条拒绝路径：key 认不出来、以及**没在跑就不许杀**——拒绝时那个进程必须还活着（这是「拒绝」和「手滑」的区别）。
 
 ---
 
@@ -990,14 +1012,24 @@ openPlan: (card) => [
 
 终端步内部（宿主）依次是：
 
-1. **已在 cmux 里运行的会话 → 聚焦它那个 workspace**（`cmux select-workspace`），而不是再 resume 一份
-2. **在 cmux 里新开 workspace 跑 resume 命令**
-3. cmux 没在运行 → **按 bundle id 启动它，然后轮询它的 socket**，就绪后再试一次
-4. 都不行 → Terminal.app
+1. **cmux 已经在跑这个会话 → 只聚焦它的 workspace**（`cmux select-workspace`），不再 resume 一份
+2. **这个项目已有 workspace → 聚焦它 + `new-surface` 开一个新 tab** 跑 resume 命令
+3. **都没有 → `cmux new-workspace --name <工作区名>`**
+4. cmux 拒绝了 → `kind: "cmux-failed"`，把 cmux 的原话交回客户端弹提示；`native: true` 是提示里那个答案，也是**唯一**会打开 Terminal.app 的路径
 
-> 第 3 步的两个细节都不是随手写的。**按 bundle id**（`com.cmuxterm.app`）而不是 `open -a cmux`，因为后者解析的是「应用文件」，比系统认的身份弱。**轮询 socket** 而不是固定 `sleep`：一个 app 启动要多久不是该猜的东西，而 socket 恰好就是下一条命令需要的东西——它是「启动了」和「能用了」的区别。``waitForCmuxSocket`` 看的是 cmux 自己报的两个路径：`~/.local/state/cmux/cmux.sock` 与 `/tmp/cmux.sock`。
+**工作区名就是「代码在哪」的坐标**，不是会话标题：本机是**项目目录名**（`work_tree_dev`），远端是 **`<ssh 别名>@<项目目录名>`**（`215@work_tree_dev`）。一个项目一个 workspace，第二个会话进同一个 workspace 的第二个 tab——**绝不用 `send` 往已经在跑的那个 tab 里写字**，那会把给另一个 agent 的命令喂给正在跑的东西。
 
-> 第 4 步是补上的。cmux 的整套命令只有**裸的 `cmux <path>` 那种形式**会「launches cmux if needed」，`new-workspace` 需要它**已经在跑**（帮助原文：Create a new workspace in the caller's window）。所以 cmux 关着的时候，每一次「打开」都静默落到了 Terminal.app——看起来就像「没有优先用 cmux」。
+第 2 步的 tab 命令前面要补 `cd <会话的 cwd> &&`：按标题匹配到的 workspace 不保证当初就是在那个目录开的（`--cwd` 只在创建 workspace 时给过）。远端那一级**不加**这个前缀——目录是对面的，本机 `cd` 进去只会是个恰好同名的本地目录，`cd` 应该在 ssh 参数里面。
+
+> 定位一个 workspace 有两个来源，都不完整、所以合并：cmux 的 **session 记录**带 `workspace_id`（cmux 启动过的 agent 都有），**workspace 列表**带标题（包括这个插件自己建的、cmux 没起过 agent 的）。前者按 `cwd` 对上卡片的 `cwd` 才算数，后者按标题等于工作区名。列表用 legacy 的 `list-workspaces --json`，因为 cmux 承诺它一直有效，就和这里已经在用的 `new-workspace` 一样。
+
+> 第 4 步的两个细节都不是随手写的。**按 bundle id**（`com.cmuxterm.app`）而不是 `open -a cmux`，因为后者解析的是「应用文件」，比系统认的身份弱。**轮询 socket** 而不是固定 `sleep`：一个 app 启动要多久不是该猜的东西，而 socket 恰好就是下一条命令需要的东西——它是「启动了」和「能用了」的区别。``waitForCmuxSocket`` 看的是 cmux 自己报的两个路径：`~/.local/state/cmux/cmux.sock` 与 `/tmp/cmux.sock`。
+
+> **socket 已经存在时，第 4 步不会去拉 cmux。** cmux 只接受「它自己启动的进程」连它的 socket，所以 socket 在、命令却被拒，那是**权限**的回答——拉起或聚焦那个 app 改变不了它，只会**无端多出一个窗口**（就是「打开还会同时唤起普通终端」的那种烦）。这时直接把拒绝原话交回去让人选。
+
+> 第 4 步本身是补上的。cmux 的整套命令只有**裸的 `cmux <path>` 那种形式**会「launches cmux if needed」，`new-workspace` 需要它**已经在跑**（帮助原文：Create a new workspace in the caller's window）。所以 cmux 关着的时候，每一次「打开」都静默落到了 Terminal.app——看起来就像「没有优先用 cmux」。
+
+> 这几个台阶**不再自动往下掉**：第 4 步以前是「cmux 不行就用 Terminal.app」，于是每次拒绝都多出一个窗口。现在第 4 步只**报告**（`cmux-failed`），由客户端那个提示决定往下走哪一级。`test/cmux.mjs` 用一个假 cmux CLI 把三层都走了一遍：新建的 workspace 叫什么名字、复用的时候发的是 `new-surface` 而不是再建一个、已经在跑的会话只 `select-workspace`。假 CLI 是必须的——真 cmux 只让它自己启动的进程连 socket，测试连不上。
 
 **刻意不跑 `codex app`**：那个子命令在桌面端缺失时会拉起安装器，点一下「打开」就下载东西不是好体验。深链要么被处理、要么静默失败。
 
@@ -1189,11 +1221,14 @@ node /path/to/dsh-session-hub/hook.mjs \
 
 ## 用原 agent 唤起会话
 
-非 DSH 会话的按钮是**「在 cmux 继续」**，它执行：
+非 DSH 会话的按钮是**「在 cmux 继续」**，但它执行的**不一定**是新建工作区——先看这个会话/这个项目在 cmux 里是不是已经有位置：
 
-```sh
-cmux new-workspace --cwd <会话的 cwd> --command "<resume 命令>" --name "<agent> · <标题>" --focus true
-```
+| 情况 | 动作 |
+| --- | --- |
+| cmux 正在跑这个会话（session 记录里有 `workspace_id` 且 pid 还在） | `cmux select-workspace --workspace <它> --focus` —— **只聚焦，不再 resume 一份**（两份会抢同一个 store，或者悄悄分叉） |
+| 这个项目已有 workspace（标题等于 `<别名>@<项目>`） | `select-workspace` + `cmux new-surface --workspace <它> --command "cd … && <resume>" --focus` —— 第二个会话进**同一个 workspace 的第二个 tab** |
+| 都没有 | `cmux new-workspace --cwd <会话的 cwd> --command "<resume 命令>" --name "<别名>@<项目>" --focus true` |
+| cmux 拒绝（例如不是它启动的进程） | 客户端弹提示：**输进这个窗口的终端 tab** / **用 Terminal.app 打开**，并把 cmux 的原话摆出来 |
 
 resume 命令按 agent 各自的口径拼：
 
@@ -1203,9 +1238,11 @@ resume 命令按 agent 各自的口径拼：
 | Codex | `codex resume <sessionId>` |
 | Gemini CLI | `gemini --resume <sessionId>` |
 
-cmux CLI 的查找顺序：`CMUX_BUNDLED_CLI_PATH` → `PATH` 里的 `cmux` → `/Applications/cmux.app/Contents/Resources/bin/cmux`。找不到 cmux、或者 `new-workspace` 失败，就退回 Terminal.app 执行同一条命令；再不行就把命令复制到剪贴板。**无论走哪条路，实际执行的命令都会在按钮 tooltip 上显示**。
+cmux CLI 的查找顺序：`CMUX_BUNDLED_CLI_PATH` → `PATH` 里的 `cmux` → `/Applications/cmux.app/Contents/Resources/bin/cmux`。**找不到 cmux 才直接用 Terminal.app**——那是「这台机器没有 cmux」，不是 cmux 拒绝。cmux **拒绝**的时候绝不自动开第二个终端：那是「打开还会同时唤起普通终端」的来源，现在改成问一句。**无论走哪条路，实际执行的命令都会显示出来**（提示里或座位 tooltip 上）。
 
-DSH 会话不走 cmux——它本来就在 DSH 里，客户端直接 `uiWorkspace.openSession()`。
+DSH 会话不走 cmux——它本来就在 DSH 里，客户端直接 `uiWorkspace.openSession()`；只在**远端**才交给宿主，因为那属于**对面那台机器自己的 DSH**。
+
+> **workspace 名不是会话标题**，是「代码在哪」：本机 `work_tree_dev`，远端 `215@work_tree_dev`。刻意不按会话命名——一个项目一个 workspace，第二个会话是第二个 tab；按会话命名会让每次「继续」都多出一个工作区，正是「打开就多一个窗口」的另一种形态。
 
 > 注意：这里用的是**朴素的 resume 命令**，不会自动补上你当初的启动参数（比如 `--dangerously-skip-permissions`）。cmux 的记录里存有原始 `launch_arguments`，但自动加上权限绕过标志是个安全决定，所以刻意没做。
 
@@ -1377,7 +1414,7 @@ ctx.inject(["sidebarRightTabs"], (scoped) => {
 - 前缀上限 2MB。极长的会话在列表里可能拿不到标题，此时**退回第一条助手回复**作为标题（这类会话通常是委派/自动化跑起来的，本来就没有人类回合）；两条都没有才显示 `(untitled)`——本机 378 个会话里剩 7 个。
 - 「运行中」以**进程是否存在**为准。进程表的映射在两种情况下是推断而不是事实：命令行没带会话 id 时按工作目录取最新的那个；以及 PID 复用理论上可能误判。
 - Claude / Codex / Gemini 的实时状态来自**本机进程表**（`ps` + `lsof`），所以任何终端里跑的都能看见——但也意味着**只能看见本机的**，远程机器上的进程看不见。
-- 唤起走 `cmux new-workspace`，**开发中未实机触发**（那会拉起 cmux 窗口）；CLI 解析、参数拼写与降级链已验证，实际唤起需要你点一次。
+- 唤起走 cmux，**这一版仍未实机点过**：cmux 只接受它自己启动的进程连 socket，所以从开发用的 shell 里发不出任何一条 cmux 命令。三层分支（新建 / 复用 workspace 加 tab / 聚焦已在跑的会话）和 `<别名>@<项目>` 的命名都由 `test/cmux.mjs` 的假 CLI 逐条断言（记下每一次 argv），但「窗口真的开成什么样」需要你点一次才算验过。
 - 无配置文件：四个来源按固定约定自动发现，插件不导出 `Config`。
 - 菜单栏助手是 **macOS 专属**，且需要 Xcode 命令行工具提供 `swiftc`；其余平台或没装工具链时该功能直接跳过（日志里说明），面板不受影响。
 
@@ -1395,6 +1432,8 @@ node test/render.mjs   # 渲染回归：把真实 client.js 在 Node 里渲染�
 node test/reload.mjs   # 热重载必须真的换掉宿主实现（两代模块实例共用 globalThis）
 node test/smoke.mjs    # 采集 / 标题 / transcript / 实时状态 / 树的完整性
 node test/delete.mjs   # 删除路径、批量删除与三条护栏
+node test/kill.mjs     # 停止一个真的进程：pid 从进程表来、SIGTERM 真的送达、没在跑就不许杀
+node test/cmux.mjs     # cmux 的三个台阶（新建 / 复用 tab / 只聚焦）与 <别名>@<项目> 的命名，用一个假 cmux CLI 记 argv
 node test/pins.mjs     # 置顶的读写、两种置顶互不干扰、删除时清理
 node test/preview.mjs  # 实时预览的推导、hook 覆盖、sink 的输入校验，以及「终端里直接起的 agent」能否被进程表发现（含它那一行的 CPU/内存）
 node test/imports.mjs  # 静态导入检查：用了没导入 / 导入了没用（宿主半边全部模块）
@@ -1441,8 +1480,10 @@ node test/remote.mjs   # 假 ssh 把另一台机器搬到本机：远端存储�
 所以 `test/render.mjs` 干了三件事：
 
 1. 用 `window.__ModuleLoader__` 的**真实握手机制**加载 `client.js`；
-2. 用桩 Cordis 上下文跑 `apply()`，抓出注册的九个组件（并按 `name#key` 区分——右侧栏 body 和它的 chip 用的是同一个 key）；
+2. 用桩 Cordis 上下文跑 `apply()`，抓出注册的**十三个**组件（并按 `name#key` 区分——右侧栏 body 和它的 chip 用的是同一个 key）；
 3. 用一个极简 React（函数组件即普通函数、函数元素立即求值、hook 单元按组件身份持久化）**真的渲染一遍**，并把 `fetch` 转发到真实的宿主路由，让数据链路也是真的。
+
+它真的点过一遍两条新路：**实时那一格的停止按钮**（断言弹确认框、确认前一个信号都没发、确认后只问宿主一次、问的是那一格的 key），以及 **cmux 拒绝时那个提示**（断言 `cmux-failed` 会开出提示、cmux 的原话被原样摆出来、提示自己不会顺手开任何东西、两个答案分别走 tab 和 `native: true`）。
 
 实测渲染出 **56 个分组、167 行、2 个展开箭头、167 个置顶开关**——167 行正好是「每组前 10 条 + 子代理行」的分页结果，2 个箭头正好是两个有子代理的会话。
 
@@ -1452,7 +1493,7 @@ node test/remote.mjs   # 假 ssh 把另一台机器搬到本机：远端存储�
 >
 > 原来的假 React 不校验类型，于是**测试全绿而线上崩**——这个缺口是本次补上的。
 
-它同时也验证了：`apply()` 恰好注册九个组件（多一个少一个都失败）、桥与确认弹窗与新建会话选择器与配置编辑器在无状态时确实渲染 `null`、以及**没有一行标题渲染出 `undefined`**。
+它同时也验证了：`apply()` 恰好注册十三个组件（多一个少一个都失败）、桥与确认弹窗与新建会话选择器与配置编辑器与 cmux 提示与停止确认框在无状态时确实渲染 `null`、以及**没有一行标题渲染出 `undefined`**。
 
 它还钉住了一条**只有远端环境才会走到的分支**：DSH 的「打开」在本机是交给本机工作区注册表的快捷路径，在远端**必须不走**——否则会拿一个远端 session id 去打开本机的会话，看起来还像是成功了。测试把 `environment` 这一个 op 的回答换成「远端」（其余 op 仍然打到真实宿主路由），再把两条分支**用 toast 区分开**：本机走快捷路径，在这个没有 `uiWorkspace` 的假环境里报 `failed`；远端转而问宿主，报 `openNone`。**把那个 `&& !onRemoteEnvironment()` 去掉，测试立刻变红**。
 
