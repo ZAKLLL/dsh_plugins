@@ -20,6 +20,7 @@ import {
   toMs,
   trackTool,
   handoffName,
+  appContextHeading,
   compactionHeading,
   turnHeading,
 } from "../shared.js";
@@ -111,6 +112,53 @@ function codexUserText(payload) {
   return looksInjected(body) ? "" : body;
 }
 
+/**
+ * What an app handed the model, in the shape a transcript can carry.
+ *
+ * Two features produce these, and both arrive as the output half of the
+ * synthetic `untrusted_input` call: a widget's saved state (`{path, state}`
+ * plus the `visualization_state_` call id) and an app-initiated message
+ * (`{kind, source, sourceId, text, structuredContent}` plus `untrusted_input_`).
+ * Anything else is left alone rather than guessed at.
+ */
+function appContextBody(output) {
+  const text = Array.isArray(output)
+    ? output.map((block) => (typeof block?.text === "string" ? block.text : "")).join("")
+    : typeof output === "string"
+      ? output
+      : "";
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object") return null;
+
+  const source =
+    typeof parsed.source === "string" && parsed.source !== ""
+      ? parsed.source
+      : typeof parsed.path === "string"
+        ? "visualization"
+        : "";
+
+  const body = [];
+  if (typeof parsed.text === "string" && parsed.text.trim() !== "") body.push(parsed.text.trim(), "");
+  const data = {};
+  if (typeof parsed.path === "string") data.path = parsed.path;
+  if (parsed.state !== null && typeof parsed.state === "object") data.state = parsed.state;
+  if (parsed.structuredContent !== null && typeof parsed.structuredContent === "object") {
+    data.structuredContent = parsed.structuredContent;
+  }
+  if (Object.keys(data).length > 0) {
+    // One line, capped: a state snapshot is a fact about the turn, not a
+    // document to read, and an app can hand over a large one.
+    body.push("```json", oneLine(JSON.stringify(data), 4000), "```", "");
+  }
+  if (body.length === 0) return null;
+  return { source, body: body.join("\n").trimEnd() };
+}
+
 function buildCodex(file, stats, events, truncated) {
   const meta = events.find((event) => event.type === "session_meta")?.payload ?? {};
 
@@ -132,6 +180,10 @@ function buildCodex(file, stats, events, truncated) {
   let assistantTitle = "";
   let messages = 0;
 
+  // The synthetic `untrusted_input` call carries nothing — the payload rides on
+  // its output half — so the call id is remembered here and consumed there.
+  const appCalls = new Set();
+
   for (const event of events) {
     // Compaction is its own event, outside the response items, and it carries
     // the summary the context was replaced with.
@@ -142,6 +194,31 @@ function buildCodex(file, stats, events, truncated) {
     }
     if (event.type !== "response_item") continue;
     const payload = event.payload ?? {};
+
+    // Something the app put in, read before the `message` filter below — that
+    // filter is exactly what used to drop these on the floor.
+    if (payload.type === "function_call" && payload.name === "untrusted_input") {
+      if (typeof payload.call_id === "string" && payload.call_id !== "") appCalls.add(payload.call_id);
+      continue;
+    }
+    if (payload.type === "function_call_output" && appCalls.has(payload.call_id)) {
+      const injected = appContextBody(payload.output);
+      if (injected !== null) {
+        lines.push(appContextHeading(injected.source, event.timestamp), "", injected.body, "");
+      }
+      continue;
+    }
+
+    // A tool call keeps the one-line shape Claude's transcripts already use:
+    // that a step happened is what a later reader needs, and the output is what
+    // would drown the conversation.
+    if (payload.type === "custom_tool_call") {
+      if (typeof payload.name === "string" && payload.name !== "") {
+        lines.push(`> tool: \`${payload.name}\``, "");
+      }
+      continue;
+    }
+
     if (payload.type !== "message") continue;
 
     if (payload.role === "user") {
@@ -272,15 +349,6 @@ async function removeCodexIndexEntry(sessionId, store) {
 
 export default defineAdapter({
   id: "codex",
-  /**
-   * How to start this agent's ACP server.
-   *
-   * From the published registry, which is the authority on the recipe and the
-   * version: `npx <package>` is how most adapters ship. Declared here so
-   * "can this row be chatted with in the panel" is answered by a declaration
-   * rather than a list in the Host that drifts.
-   */
-  acp: { command: "npx", args: ["-y", "--package=@agentclientprotocol/codex-acp@2.1.1", "codex-acp"] },
   /**
    * The Codex desktop app registers `codex://` and builds thread links from a
    * `codex://threads/` prefix.

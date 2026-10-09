@@ -20,7 +20,7 @@
  * @module dsh-session-hub/ssh
  */
 
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 
 /**
  * Quote one value for a POSIX shell, as a single word.
@@ -149,56 +149,4 @@ export function unwrapBracketed(mark, stdout) {
   const second = stdout.indexOf(mark, first + mark.length);
   if (second < 0) return null;
   return stdout.slice(first + mark.length, second).replace(/^\n+|\n+$/g, "");
-}
-
-/**
- * The one remote word that starts an ACP server in the agent's own workspace.
- *
- * ACP is newline-delimited JSON-RPC over stdio, so the whole transport question
- * is "can I get a clean pair of pipes to a process on the other machine" — and
- * `ssh -T host <command>` is exactly that. `-T` is load-bearing: with a tty the
- * agent (or the shell) may write a prompt, and a prompt on stdout is a corrupted
- * protocol stream.
- *
- * `-lc`, never `-lic`. The server is usually installed by a version manager and
- * only exists on the PATH a **login** shell assembles, so `sh -c` is not enough;
- * but an **interactive** rc also greets you, and its banner lands on stdout.
- * Measured on the machine this was written for: `zsh` prints a gitstatus notice
- * while the remote `node`/`npx` are only on the login PATH.
- *
- * The workspace is `cd`-ed on the far side, where it exists.
- *
- * @param {string} cwd The agent's workspace — a path on the *remote* machine.
- * @param {string} command The ACP server executable (e.g. `npx`).
- * @param {string[]} [args] Its arguments, each quoted as its own word.
- * @returns {string} A single word for the remote shell to parse.
- */
-export function acpRemoteCommand(cwd, command, args = []) {
-  const start = [command, ...args].map(shq).join(" ");
-  return `exec "$SHELL" -lc ${shq(`cd ${shq(cwd)} && exec ${start}`)}`;
-}
-
-/**
- * A `spawnChild` for `connectAcp` that runs the server on the far side.
- *
- * The local process deliberately gets **no** `cwd`: the agent's workspace is a
- * path on the other machine, and handing a `/home/...` directory to `spawn` here
- * fails with ENOENT before ssh ever starts. The remote `cd` is in the command.
- *
- * Process lifetime is the conversation's: killing this child closes the ssh
- * channel, which the far side sees as EOF and shuts its own server down. That is
- * what makes `chat`'s stop path work across machines without a second protocol.
- *
- * @param {string} alias SSH host alias, exactly as `~/.ssh/config` names it.
- * @param {{spawnImpl?: Function}} [options] Process launcher — injected so a
- *   test can read the argv without a network.
- * @returns {(spec: object) => object} The `spawnChild` handle `connectAcp` wants.
- */
-export function sshAcpSpawner(alias, { spawnImpl = spawn } = {}) {
-  if (typeof alias !== "string" || alias === "") throw new TypeError("an SSH alias is required to run an agent on another machine");
-  return ({ command, args = [], cwd, env }) =>
-    spawnImpl("ssh", ["-T", ...BASE_OPTIONS, ...MULTIPLEX_OPTIONS, alias, acpRemoteCommand(cwd, command, args)], {
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
 }

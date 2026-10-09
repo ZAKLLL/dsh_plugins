@@ -1,19 +1,32 @@
 /**
- * Running an ACP server on the other side of an SSH connection.
+ * The SSH transport.
  *
- * Two things are pinned here, and both have bitten before elsewhere in this
- * plugin: the quoting (a script with a space must travel as *one* remote word)
- * and the fact that the local launcher gets **no** `cwd` — the agent's workspace
- * is a path on the other machine, and handing it to `spawn` here fails with
- * ENOENT before ssh ever starts.
+ * Every remote fact this plugin has — where a machine's `$HOME` is, which stores
+ * exist there, which sessions are running — travels as **one quoted word**
+ * through `ssh host sh -c '<script>'`. Two properties are pinned here because
+ * both have bitten elsewhere in this plugin:
  *
- * No network and no ssh: the launcher takes its spawn as a parameter.
+ *   Quoting. `ssh` joins its arguments with spaces and the remote login shell
+ *     re-splits them, so a script containing a space has to arrive as a single
+ *     argv element. `shq` is read back through a real `/bin/sh` rather than
+ *     compared to a string this test also wrote.
+ *
+ *   Bytes. A session store can be zstd-framed, so stdout is collected as a
+ *     Buffer with no encoding; a utf8-decoding helper here would quietly corrupt
+ *     every frame it touched.
+ *
+ * No network and no ssh: `ssh` is replaced by a fixture on `PATH` that prints the
+ * argv it was handed, which is what makes the quoting a checked fact.
+ *
+ *   node test/ssh.mjs
  */
 
 import { execFileSync } from "node:child_process";
-import { acpRemoteCommand, shq, sshAcpSpawner } from "../ssh.js";
-import dshAdapter from "../sources/dsh.js";
-import { acpCommandFor } from "../ops/chat.js";
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { bracketed, shq, sshExec, sshText, unwrapBracketed } from "../ssh.js";
 
 let checks = 0;
 const problems = [];
@@ -22,112 +35,115 @@ function check(condition, message) {
   if (!condition) problems.push(message);
 }
 
-/** Undo one `shq()` word, so the test can read what the remote shell would see. */
+/** One `shq()` word as the remote shell would see it, or null when unquoted. */
 function unquote(word) {
   if (!word.startsWith("'") || !word.endsWith("'")) return null;
   return word.slice(1, -1).replace(/'\\''/g, "'");
 }
 
-/* ---- the remote word ------------------------------------------------ */
-const command = acpRemoteCommand("/home/zakl/zakl_jvs", "npx", ["-y", "--package=@agentclientprotocol/claude-agent-acp@0.85.1", "claude-agent-acp"]);
-{
-  check(command.startsWith('exec "$SHELL" -lc '), `the login shell must be explicit: ${command.slice(0, 40)}`);
-  // `-lic` would be interactive, and an interactive rc banners onto stdout —
-  // which is the protocol stream. Measured on the machine this was written for.
-  check(!command.includes("-lic"), "and it must not be interactive");
-
-  const script = unquote(command.slice('exec "$SHELL" -lc '.length));
-  check(script !== null, "the script must travel as a single quoted word");
-  check(script.startsWith("cd '/home/zakl/zakl_jvs' && exec "), `the workspace is cd-ed remotely: ${script.slice(0, 60)}`);
-  check(script.includes("'--package=@agentclientprotocol/claude-agent-acp@0.85.1'"), "every argv element is its own quoted word");
-  check(script.endsWith("'claude-agent-acp'"), `the executable is last: ${script.slice(-40)}`);
-  console.log(`  command: ${command.slice(0, 72)}…`);
+/** Run a whole ssh command line the way the remote login shell would. */
+function remoteShell(command) {
+  return execFileSync("/bin/sh", ["-c", command], { encoding: "utf8" });
 }
 
-/* ---- DSH's own server, on the other side ---------------------------- */
+/* ---- shorthand quoting ---------------------------------------------- */
 {
-  // The declaration read from the adapter, not retyped: this is the word that
-  // reaches a machine with no DSH on its PATH, and it has to be the `acp` profile
-  // of the DSH this plugin targets. Pinned as a whole, because a typo here is a
-  // launch that fails on someone else's computer.
-  const declaration = acpCommandFor(dshAdapter, {});
-  check(declaration !== null, "DSH must declare an ACP server for this to be worth testing");
-  const remote = acpRemoteCommand("/home/zakl/zakl_jvs", declaration.command, declaration.args);
-  const script = unquote(remote.slice('exec "$SHELL" -lc '.length));
-  check(script !== null, "DSH's server travels as one quoted word like any other");
-  // The wrapper is a *program* — a shell script with quotes, spaces and a
-  // `$(...)` in it — so what matters is that the whole thing lands as one word
-  // and that the pinned command is inside it.
-  check(
-    script.includes(`'sh' '-c' ${shq(declaration.args.at(-1))}`),
-    `the probe script must arrive as one word: ${script.slice(-120)}`,
-  );
-  check(
-    declaration.args.at(-1).includes("--package=@deepseek-ai/dsh@0.2.0-rc.2") &&
-      script.includes("dsh acp"),
-    "with the pinned command still in it",
-  );
-  check(script.startsWith("cd '/home/zakl/zakl_jvs' && exec "), "and run in that machine's workspace, not this one");
-  console.log("  dsh: the probe + npx dsh acp arrives over ssh as one word");
-}
+  check(shq("plain") === "'plain'", "a plain word is one quoted word");
+  check(shq("") === "''", "an empty word is still a word, not nothing");
+  check(shq(42) === "'42'", "and a number is stringified rather than concatenated raw");
+  check(shq("it's") === `'it'\\''s'`, "a quote inside is closed, escaped and reopened");
 
-/* ---- quoting that has to survive a round trip ----------------------- */
-{
-  const nasty = acpRemoteCommand("/home/o'brien/my work", "node", ["-e", "console.log('hi there')"]);
-  const script = unquote(nasty.slice('exec "$SHELL" -lc '.length));
-  check(script !== null, "a quote inside the workspace must not end the word early");
-  check(script.startsWith("cd '/home/o'\\''brien/my work' && exec "), `and must escape it: ${script.slice(0, 50)}`);
-  check(script.includes(`'console.log('\\''hi there'\\'')'`), "a quote inside an argument survives too");
-  console.log("  quoting: spaces and quotes inside the workspace and argv survive");
-}
-
-/* ---- the one property quoting has to have --------------------------- */
-{
-  // Not decoration: this plugin's whole remote half travels as argv through a
-  // shell, so the test reads `shq`'s output back through a real `sh -c` and
-  // compares. A payload that survives is the difference between reading a
-  // machine's sessions and running something else there.
-  for (const payload of ["/home/zakl/zakl_jvs", "/home/o'brien/my work", "a && rm -rf /; echo", "$HOME/`id`", 'quote"and\'both']) {
-    const seen = execFileSync("/bin/sh", ["-c", `printf '%s' ${shq(payload)}`], { encoding: "utf8" });
+  // Not decoration: the whole remote half travels as argv through a shell, so
+  // the test reads `shq`'s output back through a real `sh -c` and compares. A
+  // payload that survives is the difference between reading a machine's sessions
+  // and running something else there.
+  for (const payload of ["/home/zakl/zakl_jvs", "/home/o'brien/my work", "a && rm -rf /; echo", "$HOME/`id`", 'quote"and\'both', "line\nbreak"]) {
+    const seen = remoteShell(`printf '%s' ${shq(payload)}`);
     check(seen === payload, `a shell must read ${JSON.stringify(payload)} back verbatim, got ${JSON.stringify(seen)}`);
   }
-  console.log("  shq: five hostile payloads round-trip through a real /bin/sh");
+  console.log("  shq: hostile payloads round-trip through a real /bin/sh");
 }
 
-/* ---- the launcher ---------------------------------------------------- */
+/* ---- rc noise has to be separable from the answer ------------------- */
 {
-  let seen = null;
-  const spawnChild = sshAcpSpawner("envy13", {
-    spawnImpl: (cmd, args, options) => {
-      seen = { cmd, args, options };
-      return { stdin: null, stdout: null, stderr: null, on: () => {} };
-    },
-  });
-  spawnChild({ command: "npx", args: ["-y", "claude-agent-acp"], cwd: "/home/zakl/zakl_jvs", env: { PATH: "/usr/bin" } });
+  const { mark, command } = bracketed("echo the-real-answer");
+  check(command.includes(shq(mark)), "the sentinel is a quoted word, so nothing can split it");
+  check(command.indexOf(mark) !== command.lastIndexOf(mark), "and it appears on both sides of the payload");
+  check(command.includes("( echo the-real-answer )"), `the payload runs in a subshell: ${command}`);
 
-  check(seen?.cmd === "ssh", `it must be ssh, got ${seen?.cmd}`);
-  check(seen?.args.includes("-T"), "with no tty: a prompt on stdout would corrupt the protocol");
-  check(seen?.args.includes("BatchMode=yes"), "and never an interactive password prompt");
-  check(seen?.args.includes("ControlMaster=auto"), "reusing the multiplexed connection, like every other call to this machine");
-  check(seen?.args[seen.args.length - 2] === "envy13", `the alias is the second to last word, got ${seen?.args[seen.args.length - 2]}`);
-  check(seen?.args[seen.args.length - 1] === acpRemoteCommand("/home/zakl/zakl_jvs", "npx", ["-y", "claude-agent-acp"]), "and the whole command is one remote word");
-  check(seen?.options.stdio.join(",") === "pipe,pipe,pipe", `stdio must be pipes, got ${seen?.options.stdio}`);
-  // The regression this test exists for.
-  check(seen?.options.cwd === undefined, "the local process must not be given the remote workspace as its cwd");
-  check(seen?.options.env?.PATH === "/usr/bin", "and the environment passes through");
-  console.log("  launcher: ssh -T, one remote word, pipes, and no local cwd");
+  // The measured case this exists for: a login rc prints a motd, a version
+  // manager's banner, a `git status`, and the probe must still read only its own
+  // answer.
+  const noisy = remoteShell(`echo "Welcome to the machine"; ${command}`);
+  check(unwrapBracketed(mark, noisy) === "the-real-answer", `rc noise must not reach the answer: ${JSON.stringify(noisy)}`);
+
+  // And the subshell is load-bearing: a probe script that ends in `exit 0` (so a
+  // missing store does not fail the whole ssh) would otherwise kill the shell
+  // before the closing sentinel was printed, turning a good answer into none.
+  const exiting = bracketed("echo before; exit 0; echo after");
+  const out = remoteShell(exiting.command);
+  check(unwrapBracketed(exiting.mark, out) === "before", `an early exit must still be bracketed: ${JSON.stringify(out)}`);
+
+  check(unwrapBracketed(mark, "no sentinel here") === null, "a stream with no sentinels is no answer");
+  check(unwrapBracketed(mark, `${mark}\nonly one`) === null, "and neither is a stream with only one");
+  check(unwrapBracketed(mark, `${mark}\n  padded  \n${mark}`) === "  padded  ", "the payload's own whitespace is kept");
+  console.log("  bracketed: rc noise and an early exit both still yield the payload");
 }
 
-/* ---- an alias is not optional --------------------------------------- */
+/* ---- the invocation itself ------------------------------------------ */
 {
-  let threw = null;
+  // A fixture `ssh` on PATH that prints its own argv, one element per line, and
+  // exits non-zero when the remote command says `fail`. This is what lets the
+  // argv be asserted without a network.
+  const fixtureDir = mkdtempSync(join(tmpdir(), "dsh-session-hub-ssh-"));
+  const fixture = join(fixtureDir, "ssh");
+  writeFileSync(
+    fixture,
+    ["#!/bin/sh", 'for arg in "$@"; do printf "ARG|%s\\n" "$arg"; done', 'case "$*" in *fail*) exit 3;; esac', "exit 0", ""].join("\n"),
+    "utf8",
+  );
+  chmodSync(fixture, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${fixtureDir}:${previousPath}`;
   try {
-    sshAcpSpawner("");
-  } catch (error) {
-    threw = error;
+    const result = await sshExec("envy13", "printf '%s' \"$HOME\"");
+    const argv = result.stdout
+      .toString("utf8")
+      .split("\n")
+      .filter((line) => line.startsWith("ARG|"))
+      .map((line) => line.slice(4));
+    check(result.code === 0, `a successful call reports exit 0, got ${result.code}`);
+    check(Buffer.isBuffer(result.stdout), "stdout is a Buffer, so a zstd frame cannot be decoded as text by accident");
+    check(argv.includes("-o"), "the shared options are passed as separate words");
+    check(argv.includes("BatchMode=yes"), "never an interactive password prompt");
+    check(argv.includes("ConnectTimeout=8"), "with a bounded connect, so a dead machine is not a hang");
+    check(argv.includes("ControlMaster=auto"), "reusing one multiplexed connection per machine");
+    check(argv[argv.length - 2] === "envy13", `the alias is the second to last word, got ${argv[argv.length - 2]}`);
+    const script = unquote(argv[argv.length - 1].slice("sh -c ".length));
+    check(script === "printf '%s' \"$HOME\"", `the script arrives as one remote word: ${argv[argv.length - 1]}`);
+    check(argv[argv.length - 1].startsWith("sh -c "), "and it is run by a plain sh, not a login shell, unless asked");
+
+    // A login shell is opt-in: it costs a login and any noise the rc prints, and
+    // it is the only way to see a command an interactive rc puts on PATH.
+    const logged = await sshExec("envy13", "command -v claude", { login: true });
+    const loggedArgv = logged.stdout.toString("utf8").split("\n").filter((line) => line.startsWith("ARG|")).map((line) => line.slice(4));
+    check(
+      loggedArgv[loggedArgv.length - 1].startsWith('exec "$SHELL" -lic '),
+      `login:true must wrap it in a login shell: ${loggedArgv[loggedArgv.length - 1]}`,
+    );
+
+    // A non-zero exit is a *result*, not an exception: probing an agent that is
+    // not installed, or reading a file that is not there, both exit non-zero and
+    // both are answers.
+    const failed = await sshExec("envy13", "this would fail");
+    check(failed.code === 3, `a non-zero exit is reported, not thrown: ${failed.code}`);
+
+    const text = await sshText("envy13", "echo hi");
+    check(text.code === 0 && text.stdout.includes("ARG|"), "sshText is the same call, decoded");
+    console.log("  sshExec: one remote word, shared options, opt-in login, non-zero is a result");
+  } finally {
+    process.env.PATH = previousPath;
   }
-  check(threw instanceof TypeError, "an empty alias must be refused, not spawn a local process");
-  console.log("  guard: an empty alias throws");
 }
 
 console.log("");

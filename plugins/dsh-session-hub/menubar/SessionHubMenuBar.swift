@@ -41,9 +41,35 @@ struct SessionRow: Decodable {
     let rssKb: Double?
     let resumeCommand: String?
     let pending: SessionPending?
-    /// Whether this agent has an ACP server the Host can start, so a reply is
-    /// even possible. Declared by the adapter, never guessed here.
-    let canChat: Bool?
+    /// Where this session's window is, when it is running somewhere that can be
+    /// brought to the front. Named rather than a flag: the button says where it
+    /// goes, and a jump whose destination is discovered after the click is not a
+    /// jump anyone can decide to make.
+    let jump: JumpRow?
+    /// Whether the Host can open this row from a surface with no terminal of its
+    /// own — no DSH hand-off, no typing into a browser tab.
+    let canOpen: Bool?
+    /// Why this row cannot be opened here at all, when it cannot. Facts rather
+    /// than a sentence: the wording belongs to this half of the plugin.
+    let blocked: BlockedRow?
+    /// The model the session is running, when the agent reports one.
+    let model: String?
+    /// When the session was last active, in milliseconds since the epoch.
+    let at: Double?
+}
+
+/// Why a session has no window on this machine to open.
+struct BlockedRow: Decodable {
+    /// It is a DSH session owned by another DSH install.
+    let clientOwned: Bool?
+    /// It lives on a different machine.
+    let remote: Bool?
+}
+
+struct JumpRow: Decodable {
+    /// `cmux` for a workspace, `app` for an application bundle.
+    let kind: String?
+    let label: String?
 }
 
 struct EnvironmentRow: Decodable {
@@ -59,53 +85,40 @@ struct ActiveEnvironment: Decodable {
     let kind: String?
     let reachable: Bool?
     let error: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, kind, reachable, error
+    }
+
+    /// The Host may name the active machine as an object or, in the leaner
+    /// snapshot, as a bare id. Both are the same fact, and a helper that only
+    /// reads one of them shows an empty menu for the other.
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(), let id = try? single.decode(String.self) {
+            self.id = id
+            self.label = nil
+            self.kind = nil
+            self.reachable = nil
+            self.error = nil
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id)
+        self.label = try container.decodeIfPresent(String.self, forKey: .label)
+        self.kind = try container.decodeIfPresent(String.self, forKey: .kind)
+        self.reachable = try container.decodeIfPresent(Bool.self, forKey: .reachable)
+        self.error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
 }
 
-struct ChatMessage: Decodable {
-    let role: String?
-    let text: String?
-}
-
-struct ChatOption: Decodable {
-    let optionId: String
-    let name: String?
-    let kind: String?
-}
-
-struct ChatToolCall: Decodable {
-    let title: String?
-    let kind: String?
-}
-
-struct ChatPending: Decodable {
-    let id: String?
-    let expiresAt: Double?
-    let toolCall: ChatToolCall?
-    let options: [ChatOption]?
-}
-
-struct Chat: Decodable {
-    let key: String?
-    let title: String?
-    let agent: String?
-    let agentLabel: String?
-    let environment: String?
-    let sessionId: String?
-    let cwd: String?
-    let resumeCommand: String?
-    let busy: Bool?
-    let messages: [ChatMessage]?
-    let pending: [ChatPending]?
-}
-
-/// A conversation still coming up, and how long it has been coming up for.
-struct ChatOpening: Decodable {
+/// A session still being opened, and how long it has been opening for.
+struct OpenInFlight: Decodable {
     let key: String?
     let elapsedMs: Double?
 }
 
-/// A conversation that failed to start, and why.
-struct ChatFailure: Decodable {
+/// A session that failed to open, and why.
+struct OpenFailure: Decodable {
     let key: String?
     let message: String?
     let at: Double?
@@ -119,9 +132,12 @@ struct HubState: Decodable {
     let runningCount: Int?
     let sessions: [SessionRow]?
     let error: String?
-    let chats: [Chat]?
-    let opening: ChatOpening?
-    let failures: [ChatFailure]?
+    let opening: OpenInFlight?
+    let failures: [OpenFailure]?
+    /// Whether cmux is on this machine, which is what decides the *word* on the
+    /// open button. Optional because a snapshot from an older Host has no such
+    /// field, and "no cmux" is the honest reading of that.
+    let cmux: Bool?
 }
 
 // MARK: - Formatting
@@ -153,13 +169,22 @@ func formatCPU(_ percent: Double?) -> String? {
     return String(format: "%.1f%%", percent)
 }
 
+/// A wall-clock instant, milliseconds since the epoch, as "5m 前" — the same
+/// coarse scale the rest of the helper uses for durations.
+func formatRelative(_ at: Double?, now: Date) -> String? {
+    guard let at = at, at > 0 else { return nil }
+    let seconds = max(0, now.timeIntervalSince1970 - at / 1000)
+    guard let ago = formatDuration(seconds * 1000) else { return nil }
+    return "\(ago) 前"
+}
+
 // MARK: - What the view says
 
 /// The two lines of one session row: what it is, then what it costs.
 ///
 /// Split out from AppKit on purpose — this is the part worth asserting, and it
 /// can be asserted without a display.
-func sessionLines(_ session: SessionRow, chat: Chat? = nil, failure: ChatFailure? = nil) -> (first: String, second: String) {
+func sessionLines(_ session: SessionRow, opening: OpenInFlight? = nil, failure: OpenFailure? = nil) -> (first: String, second: String) {
     let raw = session.title ?? ""
     let title = raw.isEmpty ? "(untitled)" : raw
     let first = session.pending == nil ? title : "⚠ \(title)"
@@ -170,14 +195,14 @@ func sessionLines(_ session: SessionRow, chat: Chat? = nil, failure: ChatFailure
     if let cpu = formatCPU(session.cpuPercent) { facts.append(cpu) }
     if let memory = formatMemory(session.rssKb) { facts.append(memory) }
     if let up = formatDuration(session.elapsedMs) { facts.append(up) }
-    if let chat = chat {
-        if chatWaitCount(chat) > 0 { facts.append("等你决定") }
-        else if chat.busy == true { facts.append("回答中…") }
-        else { facts.append("对话中") }
+    if opening != nil {
+        facts.append("正在打开…")
     } else if failure != nil {
-        // The row says so too, not just the window: a click that silently did
+        // The row says so too, not just the popup: a click that silently did
         // nothing is the failure mode this whole change is about.
         facts.append("打开失败")
+    } else if session.blocked != nil {
+        facts.append("无法从这里打开")
     }
     if let pending = session.pending {
         let label = pending.label ?? ""
@@ -191,7 +216,15 @@ func sessionLines(_ session: SessionRow, chat: Chat? = nil, failure: ChatFailure
 /// The header: how many are running, on which machine, and how fresh that is.
 func headerLines(_ state: HubState?, now: Date) -> (first: String, second: String) {
     let running = state?.runningCount ?? state?.sessions?.count ?? 0
-    let environment = state?.active?.label ?? state?.active?.id ?? "本机"
+    // The active machine may arrive as a bare id, in which case the catalogue
+    // beside it is where the human-readable label lives.
+    let activeId = state?.active?.id
+    let catalogued = activeId.flatMap { id in (state?.environments ?? []).first { $0.id == id } }
+    let environment = state?.active?.label
+        ?? catalogued?.label
+        ?? catalogued?.alias
+        ?? activeId
+        ?? "本机"
     let first = "运行中 \(running) · \(environment)"
 
     guard let at = state?.generatedAt, at > 0 else { return (first, "还没有快照") }
@@ -213,13 +246,11 @@ func environmentLines(_ state: HubState?) -> [(id: String, label: String, active
 
 /// The status item's glyph: a warning while something waits on a human.
 ///
-/// Both kinds of waiting count — the agent's own pending tool (read from its
-/// store) and a decision an ACP conversation is blocked on. Either way, someone
-/// is stopped until a person looks.
+/// The agent's own pending tool is the whole reason to look: someone is stopped
+/// until a person reads it.
 func statusSymbolName(_ state: HubState?) -> String {
     let sessionPending = (state?.sessions ?? []).contains { $0.pending != nil }
-    let chatPending = !pendingDecisions(state).isEmpty
-    return (sessionPending || chatPending) ? "exclamationmark.triangle" : "brain.head.profile"
+    return sessionPending ? "exclamationmark.triangle" : "brain.head.profile"
 }
 
 /// The number beside the glyph; nothing at all when nothing is running.
@@ -228,45 +259,94 @@ func statusTitle(_ state: HubState?) -> String {
     return running > 0 ? " \(running)" : ""
 }
 
-/// The conversation for one session key, if it is open.
-func chatFor(_ state: HubState?, key: String?) -> Chat? {
+/// The session row for one key, if the snapshot still has it.
+func sessionFor(_ state: HubState?, key: String?) -> SessionRow? {
     guard let key = key else { return nil }
-    return (state?.chats ?? []).first { $0.key == key }
+    return (state?.sessions ?? []).first { $0.key == key }
 }
 
-/// The start that is in flight for this key, if it is this one.
-func openingFor(_ state: HubState?, key: String?) -> ChatOpening? {
+/// The open that is in flight for this key, if it is this one.
+func openingFor(_ state: HubState?, key: String?) -> OpenInFlight? {
     guard let key = key, state?.opening?.key == key else { return nil }
     return state?.opening
 }
 
-/// The last failure for this key, if starting it failed.
-func failureFor(_ state: HubState?, key: String?) -> ChatFailure? {
+/// The last failure for this key, if opening it failed.
+func failureFor(_ state: HubState?, key: String?) -> OpenFailure? {
     guard let key = key else { return nil }
     return (state?.failures ?? []).first { $0.key == key }
 }
 
-/// Is this conversation waiting on a person, and on what?
-func chatWaitCount(_ chat: Chat?) -> Int {
-    (chat?.pending ?? []).count
+/// Why this session cannot be opened here, when it cannot. `blocked` is a bag of
+/// facts, so the sentence is written once, here.
+func blockedReason(_ blocked: BlockedRow?) -> String? {
+    guard let blocked = blocked else { return nil }
+    if blocked.clientOwned == true || blocked.remote == true {
+        return "DSH 会话由那台机器上的 DSH 自己打开，这里没有窗口可以承载它"
+    }
+    return "这个会话现在没有能打开它的方式"
 }
 
-/// Every decision waiting anywhere, flattened for the top of the menu.
-func pendingDecisions(_ state: HubState?) -> [(chat: Chat, pending: ChatPending)] {
-    var out: [(Chat, ChatPending)] = []
-    for chat in state?.chats ?? [] {
-        for pending in chat.pending ?? [] {
-            out.append((chat, pending))
-        }
+/// What the open button says, which follows what the Host can actually do.
+func openButtonTitle(hasCmux: Bool) -> String {
+    hasCmux ? "在 cmux 中打开" : "在终端里继续"
+}
+
+/// One labelled fact in the detail popup.
+///
+/// A struct rather than a view so the popup's content can be built and asserted
+/// without AppKit, the same way `sessionLines` is.
+struct DetailLine {
+    let label: String
+    let value: String
+    let monospaced: Bool
+
+    init(_ label: String, _ value: String, monospaced: Bool = false) {
+        self.label = label
+        self.value = value
+        self.monospaced = monospaced
     }
+}
+
+/// The facts about one session, in reading order, omitting what the agent did not
+/// report (an empty row for a missing PID reads worse than no row).
+func detailLines(_ session: SessionRow?, now: Date) -> [DetailLine] {
+    guard let session = session else { return [] }
+    var out: [DetailLine] = []
+    if let agent = session.agentLabel ?? session.agent, !agent.isEmpty { out.append(DetailLine("代理", agent)) }
+    if let project = session.project, !project.isEmpty { out.append(DetailLine("项目", project)) }
+    if let cwd = session.cwd, !cwd.isEmpty { out.append(DetailLine("目录", cwd, monospaced: true)) }
+    if let pid = session.pid { out.append(DetailLine("PID", "\(pid)")) }
+    if let up = formatDuration(session.elapsedMs) { out.append(DetailLine("运行", up)) }
+    if let cpu = formatCPU(session.cpuPercent) { out.append(DetailLine("CPU", cpu)) }
+    if let memory = formatMemory(session.rssKb) { out.append(DetailLine("内存", memory)) }
+    if let model = session.model, !model.isEmpty { out.append(DetailLine("模型", model)) }
+    if let at = formatRelative(session.at, now: now) { out.append(DetailLine("最近活动", at)) }
+    if let command = session.resumeCommand, !command.isEmpty { out.append(DetailLine("将输入", command, monospaced: true)) }
     return out
 }
 
-/// Conversations whose session is no longer in the running list. Without this
-/// block a conversation could be alive and invisible at the same time.
-func chatsWithoutRows(_ state: HubState?) -> [Chat] {
-    let keys = Set((state?.sessions ?? []).map { $0.key ?? "" })
-    return (state?.chats ?? []).filter { !keys.contains($0.key ?? "") }
+/// The line under the title: what this session is doing right now.
+///
+/// An open in flight and a failure both outrank the session's own state: they are
+/// the answer to the click that opened this popup, and the reason to keep looking
+/// at it rather than at the menu.
+func detailStatus(_ session: SessionRow?, opening: OpenInFlight?, failure: OpenFailure?) -> String {
+    if let failure = failure {
+        return "打开失败：\(failure.message ?? "原因未知")"
+    }
+    if let opening = opening {
+        // Seconds are spelled out only once the wait is long enough to wonder
+        // about: "正在打开… 0s" reads as a count of nothing.
+        if let ms = opening.elapsedMs, ms >= 3000, let elapsed = formatDuration(ms) {
+            return "正在打开… 已 \(elapsed)"
+        }
+        return "正在打开…"
+    }
+    guard let session = session else { return "这个会话已经不在列表里了" }
+    // The agent is a fact in `detailLines`; this line is only the state, spelled
+    // the same way the menu spells it, so the two cannot drift.
+    return session.pending == nil ? "运行中" : "等待输入"
 }
 
 // MARK: - App
@@ -280,17 +360,15 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
 
     private let directory: URL
     private let hostPid: pid_t?
-    /// One window at a time: a quick reply is a reply to *this* conversation.
-    private var conversation: ConversationWindow!
+    /// One at a time: the popup is about *this* session.
+    private var detail: SessionDetailPopover!
 
     init(directory: URL, hostPid: pid_t?) {
         self.directory = directory
         self.hostPid = hostPid
         super.init()
-        self.conversation = ConversationWindow(
-            send: { [weak self] action, fields in self?.sendChatCommand(action, fields: fields) },
-            copy: { [weak self] text in self?.copyToPasteboard(text) },
-            activateDsh: { [weak self] in self?.activateDsh() }
+        self.detail = SessionDetailPopover(
+            send: { [weak self] action, fields in self?.sendCommand(action, fields: fields) }
         )
     }
 
@@ -326,7 +404,7 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
         lastStateData = data
         state = decoded
         rebuildMenu()
-        conversation.render(state)
+        detail.render(state)
     }
 
     // MARK: menu
@@ -344,34 +422,11 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
             menu.addItem(disabledItem(twoLine("等待 DSH 数据…", "菜单栏跟随 DSH 宿主进程")))
         }
 
-        // Decisions first. An agent that is blocked on a question is the one
-        // thing in this menu that is *waiting* — putting it above the list is
-        // the whole reason to have a menu bar at all.
-        let decisions = pendingDecisions(state)
-        if !decisions.isEmpty {
-            menu.addItem(.separator())
-            for (chat, pending) in decisions.prefix(4) {
-                menu.addItem(decisionItem(chat: chat, pending: pending))
-            }
-            if decisions.count > 4 {
-                menu.addItem(disabledItem(NSAttributedString(string: "还有 \(decisions.count - 4) 个决定…")))
-            }
-        }
-
         let sessions = state?.sessions ?? []
         if !sessions.isEmpty {
             menu.addItem(.separator())
             for session in sessions {
                 menu.addItem(sessionItem(session))
-            }
-        }
-
-        let loose = chatsWithoutRows(state)
-        if !loose.isEmpty {
-            menu.addItem(.separator())
-            menu.addItem(disabledItem(NSAttributedString(string: "对话（会话已结束）")))
-            for chat in loose {
-                menu.addItem(conversationItem(chat))
             }
         }
 
@@ -401,95 +456,23 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
         statusItem.button?.title = statusTitle(state)
     }
 
-    /// One decision: the tool it is about, then the agent's own options.
+    /// One session for one popup: clicking the row opens its detail window.
     ///
-    /// The options are the agent's, verbatim. This menu does not invent an
-    /// "allow" — it can only send back an option id that arrived in the request,
-    /// which is the same rule the panel follows.
-    private func decisionItem(chat: Chat, pending: ChatPending) -> NSMenuItem {
-        let item = NSMenuItem()
-        let tool = pending.toolCall?.title ?? pending.toolCall?.kind ?? "工具"
-        let session = chat.title ?? chat.agentLabel ?? "会话"
-        item.attributedTitle = twoLine("⚠ \(tool)", session)
-
-        let submenu = NSMenu()
-        submenu.autoenablesItems = false
-        for option in pending.options ?? [] {
-            let name = option.name ?? option.optionId
-            let button = NSMenuItem(title: name, action: #selector(answerPermission(_:)), keyEquivalent: "")
-            button.target = self
-            button.representedObject = [chat.key ?? "", pending.id ?? "", option.optionId]
-            submenu.addItem(button)
-        }
-        if submenu.items.isEmpty {
-            submenu.addItem(disabledItem(NSAttributedString(string: "这个请求没有可选答复")))
-        }
-        submenu.addItem(.separator())
-        submenu.addItem(conversationLinkItem(chat, title: "打开对话…"))
-        item.submenu = submenu
-        return item
-    }
-
-    private func conversationLinkItem(_ chat: Chat, title: String) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: #selector(openConversation(_:)), keyEquivalent: "")
-        item.target = self
-        item.representedObject = chat.key
-        return item
-    }
-
-    private func conversationItem(_ chat: Chat) -> NSMenuItem {
-        let item = NSMenuItem()
-        let title = chat.title ?? chat.agentLabel ?? "对话"
-        var facts: [String] = []
-        if chat.busy == true { facts.append("回答中…") }
-        if chatWaitCount(chat) > 0 { facts.append("等你决定") }
-        if let environment = chat.environment { facts.append(environment) }
-        item.attributedTitle = twoLine(title, facts.isEmpty ? "点击继续对话" : facts.joined(separator: " · "))
-        item.target = self
-        item.action = #selector(openConversation(_:))
-        item.representedObject = chat.key
-        item.isEnabled = true
-        return item
-    }
-
+    /// No Host round trip is needed to show it — the popup is built from the same
+    /// snapshot this menu was built from — so the click always answers, and the
+    /// only thing that is asked of the Host is the open or the jump inside.
     private func sessionItem(_ session: SessionRow) -> NSMenuItem {
-        let key = session.key
-        let chat = chatFor(state, key: key)
-        let lines = sessionLines(session, chat: chat)
-
-        // A session whose agent has an ACP server is one click from a reply.
-        // One that does not keeps the copy actions instead — offering "回复" on
-        // an agent this panel cannot start a server for would be a lie.
-        if session.canChat == true {
-            let item = NSMenuItem()
-            item.attributedTitle = twoLine(lines.first, lines.second)
-            item.target = self
-            item.action = #selector(openConversation(_:))
-            item.representedObject = key
-            item.isEnabled = true
-            item.toolTip = "点击回复 / 查看交互"
-            return item
-        }
+        let opening = openingFor(state, key: session.key)
+        let failure = failureFor(state, key: session.key)
+        let lines = sessionLines(session, opening: opening, failure: failure)
 
         let item = NSMenuItem()
         item.attributedTitle = twoLine(lines.first, lines.second)
-        let submenu = NSMenu()
-        submenu.autoenablesItems = false
-        if let command = session.resumeCommand, !command.isEmpty {
-            submenu.addItem(copyItem(title: "复制续接命令", value: command))
-        }
-        if let cwd = session.cwd, !cwd.isEmpty {
-            submenu.addItem(copyItem(title: "复制工作目录", value: cwd))
-        }
-        if let pid = session.pid {
-            submenu.addItem(disabledItem(NSAttributedString(string: "PID \(pid)")))
-        }
-        if !submenu.items.isEmpty {
-            item.submenu = submenu
-            item.isEnabled = true
-        } else {
-            item.isEnabled = false
-        }
+        item.target = self
+        item.action = #selector(openSessionDetail(_:))
+        item.representedObject = session.key
+        item.isEnabled = true
+        item.toolTip = "点击查看会话详情"
         return item
     }
 
@@ -510,13 +493,6 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
         }
         parent.submenu = submenu
         return parent
-    }
-
-    private func copyItem(title: String, value: String) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: #selector(copyValue(_:)), keyEquivalent: "")
-        item.target = self
-        item.representedObject = value
-        return item
     }
 
     private func disabledItem(_ title: NSAttributedString) -> NSMenuItem {
@@ -548,35 +524,32 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
 
     // MARK: actions
 
-    /// Start (or find) the conversation for a session, then show it.
+    /// Open one session's detail popup, from the snapshot this menu was built from.
     ///
-    /// The window is shown immediately and says "正在打开…": an ACP server can
-    /// take a few seconds to come up, and a click that appears to do nothing for
-    /// three seconds gets clicked again.
-    @objc private func openConversation(_ sender: NSMenuItem) {
+    /// No command is written here: showing what the helper already knows is not a
+    /// reason to ask the Host anything. Only the buttons inside write commands,
+    /// and only when a person presses one.
+    @objc private func openSessionDetail(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String, !key.isEmpty else { return }
-        let existing = chatFor(state, key: key)
-        conversation.show(key: key, chat: existing)
-        if existing == nil { writeCommand(action: "chat-open", fields: ["key": key]) }
+        // Anchored to the menu bar icon, which is where the click came from —
+        // `statusItem.button` is that icon, and it is nil only if the item was
+        // never installed, in which case there is nothing to hang a popover on.
+        detail.show(key: key, state: state, from: statusItem.button)
     }
 
-    @objc private func answerPermission(_ sender: NSMenuItem) {
-        guard let parts = sender.representedObject as? [String], parts.count == 3 else { return }
-        writeCommand(action: "chat-permission", fields: [
-            "key": parts[0],
-            "id": parts[1],
-            "optionId": parts[2],
-        ])
-    }
-
-    /// Called by the conversation window; kept here so every write is in one place.
-    func sendChatCommand(_ action: String, fields: [String: String]) {
+    /// Called by the detail popup; kept here so every write is in one place.
+    func sendCommand(_ action: String, fields: [String: String]) {
         writeCommand(action: action, fields: fields)
     }
 
-    /// `--dump-window` opens this class's window in memory only.
-    func conversationSnapshot(_ state: HubState?) -> [String] {
-        conversation.testingSnapshot(state: state)
+    /// `--dump-window` builds this popup in memory only.
+    func sessionDetailSnapshot(_ state: HubState?) -> [String] {
+        detail.testingSnapshot(state: state)
+    }
+
+    /// Draw the detail popup to a PNG, for review without a menu bar.
+    func renderSessionDetail(_ state: HubState?, to path: String) -> String? {
+        detail.renderSnapshot(state: state, to: path)
     }
 
     @objc private func switchEnvironment(_ sender: NSMenuItem) {
@@ -586,17 +559,6 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
 
     @objc private func refreshNow() {
         writeCommand(action: "refresh", fields: [:])
-    }
-
-    @objc private func copyValue(_ sender: NSMenuItem) {
-        guard let text = sender.representedObject as? String else { return }
-        copyToPasteboard(text)
-    }
-
-    private func copyToPasteboard(_ text: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
     }
 
     @objc private func openDsh() {
@@ -633,382 +595,395 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
     }
 }
 
-// MARK: - The quick reply window
+// MARK: - The session detail popup
 
-/// The conversation as text — one implementation, used by the window and by
-/// `--dump`, so what a test reads is what a person reads.
-func transcriptText(_ chat: Chat?) -> NSAttributedString {
-    let out = NSMutableAttributedString()
-    let meta: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
-        .foregroundColor: NSColor.secondaryLabelColor,
-    ]
-    let body: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 12),
-        .foregroundColor: NSColor.labelColor,
-    ]
-    let tool: [NSAttributedString.Key: Any] = [
-        .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
-        .foregroundColor: NSColor.secondaryLabelColor,
-    ]
-    for message in chat?.messages ?? [] {
-        let role = message.role ?? "assistant"
-        let who = role == "user" ? "你" : (role == "tool" ? "工具" : "回答")
-        let text = (message.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        out.append(NSAttributedString(string: who + "\n", attributes: meta))
-        out.append(NSAttributedString(string: (text.isEmpty ? "…" : text) + "\n\n", attributes: role == "tool" ? tool : body))
-    }
-    return out
-}
-
-/// One line saying what this conversation is doing right now.
+/// A scroll view's document view, laid out from the top.
 ///
-/// The "still opening" case is spelled out with its elapsed time on purpose. The
-/// first `npx` of an agent's ACP server downloads a package and its whole tree,
-/// which can honestly take minutes — and a window that says "a few seconds" for
-/// three minutes is worse than one that says nothing, because it reads as broken.
-func conversationStatus(_ chat: Chat?, opening: ChatOpening? = nil, failure: ChatFailure? = nil) -> String {
-    if let chat = chat {
-        let where_ = chat.environment ?? "本机"
-        if chatWaitCount(chat) > 0 { return "等你决定 · \(where_)" }
-        if chat.busy == true { return "正在回答… · \(where_)" }
-        return "对话中 · \(chat.agentLabel ?? chat.agent ?? "agent") · \(where_)"
-    }
-    if let failure = failure {
-        return "打开失败：\(failure.message ?? "原因未知")"
-    }
-    if let opening = opening {
-        let elapsed = formatDuration(opening.elapsedMs) ?? "0s"
-        return "正在打开对话… 已 \(elapsed)（首次要下载 agent 服务器，可能几分钟）"
-    }
-    return "正在打开对话…"
+/// `NSView` is bottom-up by default, which puts a short detail at the bottom of
+/// an otherwise empty panel — the first thing anyone would call broken.
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
 }
 
-/// A button that remembers which decision it answers.
+/// The detail of one session, as a popover hanging off the menu bar icon.
 ///
-/// `NSButton` has no `representedObject` (only `NSMenuItem` does), and an index
-/// into an array that the next poll rebuilds would answer the wrong question.
-final class PayloadButton: NSButton {
-    var payload: [String] = []
-}
-
+/// It shows what the helper already knows and offers the two things that can be
+/// done with it: open it (cmux first, a terminal otherwise) or jump to the window
+/// it is already running in. Both are fire-and-forget; the popover re-renders from
+/// the next snapshot, so `opening` and `failures` are the only answers it reads.
+///
+/// Building it is itself a check: `--dump-window` reads back what it built,
+/// because a control that cannot be reached by a test is a control that rots.
 @MainActor
-final class ConversationWindow: NSObject {
-    private var panel: NSPanel?
+final class SessionDetailPopover: NSObject {
+    private var popover: NSPopover?
     private var header: NSTextField?
     private var status: NSTextField?
-    private var scroll: NSScrollView?
-    private var transcript: NSTextView?
-    private var permissions: NSStackView?
-    private var input: NSTextField?
-    private var send: NSButton?
-    private var stop: NSButton?
-    private var retry: NSButton?
-    private var copyResumeButton: NSButton?
-    private var copyCwdButton: NSButton?
+    private var details: NSStackView?
+    private var note: NSTextField?
+    private var openButton: NSButton?
+    private var jumpButton: NSButton?
+    private var goRow: NSStackView?
 
     private var key: String?
-    private var chat: Chat?
-    private var opening: ChatOpening?
-    private var failure: ChatFailure?
+    /// The session row this popover is about, when the snapshot has one.
+    ///
+    /// Kept whole rather than split into fields: the popup is a view of exactly
+    /// this row, and picking four strings out of it is how a title ends up on a
+    /// row it did not come from.
+    private var session: SessionRow?
+    private var opening: OpenInFlight?
+    private var failure: OpenFailure?
+    /// Whether cmux is on this machine, which is what decides the *word* on the
+    /// open button. From the snapshot, because the menu bar has no terminal.
+    private var machineHasCmux = false
 
     private let onSend: (String, [String: String]) -> Void
-    private let onCopy: (String) -> Void
-    private let onActivateDsh: () -> Void
 
-    init(
-        send: @escaping (String, [String: String]) -> Void,
-        copy: @escaping (String) -> Void,
-        activateDsh: @escaping () -> Void
-    ) {
+    init(send: @escaping (String, [String: String]) -> Void) {
         self.onSend = send
-        self.onCopy = copy
-        self.onActivateDsh = activateDsh
         super.init()
     }
 
-    func show(key: String, chat: Chat?) {
+    /// Show it under the menu bar icon, for this session key.
+    ///
+    /// Rendered from the snapshot the menu was already built from, so opening it
+    /// needs no Host round trip and always answers immediately.
+    func show(key: String, state: HubState?, from anchor: NSView?) {
         self.key = key
-        self.chat = chat
-        let panel = self.panel ?? build()
-        self.panel = panel
+        adopt(state)
+        let popover = self.popover ?? build()
+        self.popover = popover
         renderContent()
-        input?.stringValue = ""
+        guard let anchor = anchor else { return }
         NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
-        if let input = input { panel.makeFirstResponder(input) }
+        // Sized to what it holds, taken after `renderContent` so the height is
+        // this session's and not the previous one's.
+        if let view = popover.contentViewController?.view {
+            view.layoutSubtreeIfNeeded()
+            popover.contentSize = view.fittingSize
+        }
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
     }
 
-    /// Re-render from the newest snapshot, if this window is the open one.
-    func render(_ state: HubState?) {
-        guard panel != nil, let key = key else { return }
-        chat = chatFor(state, key: key)
+    /// Take everything this popover shows from one snapshot.
+    private func adopt(_ state: HubState?) {
+        guard let key = key else { return }
+        session = sessionFor(state, key: key)
         opening = openingFor(state, key: key)
         failure = failureFor(state, key: key)
+        machineHasCmux = state?.cmux == true
+    }
+
+    /// Re-render from the newest snapshot, if this popover is the open one.
+    ///
+    /// The `isShown` guard is not only about avoiding work: this is called on
+    /// every publish, and a transient popover keeps its content view after it
+    /// closes. Rebuilding the rows twice a second for a popup nobody is looking
+    /// at would be the plugin's only cost that runs forever.
+    func render(_ state: HubState?) {
+        guard let popover = popover, popover.isShown, key != nil else { return }
+        adopt(state)
         renderContent()
+        // An open in flight becomes a failure becomes nothing; without this the
+        // popover would keep the height the first of those needed.
+        if let view = popover.contentViewController?.view {
+            view.layoutSubtreeIfNeeded()
+            popover.contentSize = view.fittingSize
+        }
     }
 
     private func renderContent() {
-        // The status is the whole point of this window's empty state: it is the
-        // only place that can tell a slow first start from a broken one.
-        status?.stringValue = conversationStatus(chat, opening: opening, failure: failure)
+        if let title = session?.title, !title.isEmpty {
+            header?.stringValue = title
+        } else {
+            header?.stringValue = "会话"
+        }
+
+        // The status is where the two answers this popup waits for land: a start
+        // that is in flight, and the reason it failed. Otherwise it is the state
+        // the snapshot reports for the row.
+        let statusText = detailStatus(session, opening: opening, failure: failure)
+        status?.stringValue = statusText
+        status?.toolTip = statusText
         status?.textColor = failure == nil ? NSColor.secondaryLabelColor : NSColor.systemRed
 
-        guard let chat = chat else {
-            header?.stringValue = "会话"
-            transcript?.textStorage?.setAttributedString(NSAttributedString(string: ""))
-            rebuildPermissions(nil)
-            setActionsEnabled(false)
-            // Nothing to stop or copy yet, but "try again" is exactly what this
-            // state calls for — the open may have failed, or been dropped.
-            retry?.isEnabled = opening == nil
-            return
+        rebuildDetails()
+
+        // At most the two actions exist, and each is offered only when the
+        // snapshot says it is possible. The open button is disabled while this
+        // exact session is already coming up, so a second click cannot ask twice.
+        //
+        // They are also mutually exclusive, jump first: a jump means this session
+        // is already running *somewhere*, and "open beside it" is an offer to start
+        // a second copy of a live session — which every agent here refuses, and
+        // which is the one outcome this whole surface exists to avoid. Where the
+        // window is known, that is the action; opening is for the rest.
+        let jumpLabel = session?.jump?.label ?? ""
+        let showJump = !jumpLabel.isEmpty
+        let showOpen = session?.canOpen == true && !showJump
+        let openingThis = opening != nil
+
+        openButton?.isHidden = !showOpen
+        openButton?.isEnabled = showOpen && !openingThis
+        if showOpen {
+            openButton?.title = openButtonTitle(hasCmux: machineHasCmux)
+            // The word follows what the Host can actually do: with cmux here it
+            // opens a cmux window (or focuses the one this project already has),
+            // and without it the same command is a terminal. Saying "cmux" on a
+            // machine that has none would be the button lying about itself.
+            openButton?.toolTip = machineHasCmux ? "切到这个项目的 cmux 工作区，没有就开一个并续接" : "用 Terminal 续接这条会话"
         }
-        header?.stringValue = chat.title ?? chat.agentLabel ?? "对话"
-        transcript?.textStorage?.setAttributedString(transcriptText(chat))
-        transcript?.scrollToEndOfDocument(nil)
-        rebuildPermissions(chat)
-        setActionsEnabled(true)
-        stop?.isEnabled = true
-        retry?.isEnabled = false
-        copyResumeButton?.isEnabled = !(chat.resumeCommand ?? "").isEmpty
-        copyCwdButton?.isEnabled = !(chat.cwd ?? "").isEmpty
-        input?.isEnabled = chat.busy != true
-        send?.isEnabled = chat.busy != true
-        input?.placeholderString = chat.busy == true ? "正在回答…" : "回复…（回车发送）"
-    }
-
-    private func setActionsEnabled(_ enabled: Bool) {
-        stop?.isEnabled = enabled
-        copyResumeButton?.isEnabled = enabled
-        copyCwdButton?.isEnabled = enabled
-        input?.isEnabled = enabled
-        send?.isEnabled = enabled
-    }
-
-    /// The agent's own options, one button each — the same rule as the panel:
-    /// this window can only send back an option id that arrived in the request.
-    private func rebuildPermissions(_ chat: Chat?) {
-        guard let box = permissions else { return }
-        for view in box.arrangedSubviews { view.removeFromSuperview() }
-
-        for pending in (chat?.pending ?? []).prefix(2) {
-            let row = NSStackView()
-            row.orientation = .horizontal
-            row.spacing = 6
-            let label = NSTextField(labelWithString: "⚠ \(pending.toolCall?.title ?? pending.toolCall?.kind ?? "工具")")
-            label.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-            label.lineBreakMode = .byTruncatingTail
-            row.addArrangedSubview(label)
-            for option in pending.options ?? [] {
-                let button = PayloadButton(title: option.name ?? option.optionId, target: self, action: #selector(answer(_:)))
-                button.bezelStyle = .rounded
-                button.controlSize = .small
-                button.payload = [chat?.key ?? "", pending.id ?? "", option.optionId]
-                button.keyEquivalent = ""
-                row.addArrangedSubview(button)
-            }
-            box.addArrangedSubview(row)
+        jumpButton?.isHidden = !showJump
+        jumpButton?.isEnabled = showJump
+        if showJump {
+            jumpButton?.title = "跳到 \(jumpLabel)"
+            jumpButton?.toolTip = session?.jump?.kind == "cmux" ? "切到它在 cmux 里的工作区" : "把 \(jumpLabel) 切到前面"
         }
-        let hidden = (chat?.pending ?? []).isEmpty
-        box.isHidden = hidden
+        goRow?.isHidden = !showOpen && !showJump
+
+        // When there is no button at all, the popup has to say why. A blocked
+        // session is the one case with a real explanation; everything else is
+        // simply a row nothing here can open.
+        let explain = !showOpen && !showJump
+        note?.isHidden = !explain
+        note?.stringValue = explain ? (blockedReason(session?.blocked) ?? "这里没有能打开它的方式") : ""
     }
 
-    @objc private func answer(_ sender: PayloadButton) {
-        guard sender.payload.count == 3 else { return }
-        onSend("chat-permission", ["key": sender.payload[0], "id": sender.payload[1], "optionId": sender.payload[2]])
-    }
-
-    @objc private func sendPrompt() {
-        guard let key = key, let field = input else { return }
-        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        onSend("chat-prompt", ["key": key, "text": text])
-        field.stringValue = ""
-        status?.stringValue = "已发送 · 等待回答…"
-    }
-
-    @objc private func stopConversation() {
-        guard let key = key else { return }
-        onSend("chat-stop", ["key": key])
-        status?.stringValue = "正在停止…"
-    }
-
-    /// Ask for this conversation again, after a failure or a dropped command.
-    /// The bridge drops a duplicate while one is already coming up, so clicking
-    /// this twice cannot start two agents for one conversation.
-    @objc private func retryConversation() {
-        guard let key = key else { return }
-        onSend("chat-open", ["key": key])
-        status?.stringValue = "正在打开对话…"
-        retry?.isEnabled = false
-    }
-
-    @objc private func copyResume() {
-        if let command = chat?.resumeCommand, !command.isEmpty { onCopy(command) }
-    }
-
-    @objc private func copyCwd() {
-        if let cwd = chat?.cwd, !cwd.isEmpty { onCopy(cwd) }
-    }
-
-    @objc private func focusDsh() {
-        onActivateDsh()
-    }
-
-    /// Build the window and report what it says, without showing it.
+    /// Draw the facts: one labelled line each, in the order `detailLines` chose.
     ///
-    /// The window is the one part of this helper that cannot be checked by
-    /// reading a JSON dump, and it is also the part most likely to break
-    /// silently (a missing button is not a crash). So building it is itself a
-    /// check: `--dump-window` runs this and asserts on the lines.
+    /// Rebuilt rather than diffed, because the snapshot is the truth and this is
+    /// called on every poll: matching two lists to save a label allocation would
+    /// be the only place the two could disagree.
+    private func rebuildDetails() {
+        guard let box = details else { return }
+        for view in box.arrangedSubviews { view.removeFromSuperview() }
+        for line in detailLines(session, now: Date()) {
+            box.addArrangedSubview(detailRow(line))
+        }
+    }
+
+    /// One fact: a quiet label, then its value.
+    private func detailRow(_ line: DetailLine) -> NSView {
+        let name = NSTextField(labelWithString: line.label)
+        name.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        name.textColor = NSColor.secondaryLabelColor
+        name.alignment = .right
+        name.setContentHuggingPriority(.required, for: .horizontal)
+        name.widthAnchor.constraint(equalToConstant: 60).isActive = true
+
+        let value = NSTextField(wrappingLabelWithString: line.value)
+        value.font = line.monospaced
+            ? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+            : NSFont.systemFont(ofSize: 12)
+        value.textColor = NSColor.labelColor
+        value.isSelectable = true
+        // Stated rather than left to layout: a wrapping label in a stack view that
+        // has not been sized yet otherwise reports one very long line.
+        value.preferredMaxLayoutWidth = 250
+        value.translatesAutoresizingMaskIntoConstraints = false
+
+        let row = NSStackView(views: [name, value])
+        row.orientation = .horizontal
+        row.alignment = .firstBaseline
+        row.spacing = 8
+        return row
+    }
+
+    /// Open this session the way every other surface opens it: cmux first when it
+    /// is there, a terminal otherwise.
+    ///
+    /// Fire-and-forget. The answer is the window coming up, and a refusal arrives
+    /// in the next snapshot as a failure for this key — which is what the popover
+    /// re-renders into "打开失败：…".
+    @objc private func openSession() {
+        guard let key = key else { return }
+        onSend("session-open", ["key": key])
+        status?.stringValue = machineHasCmux ? "正在打开 cmux…" : "正在打开终端…"
+        openButton?.isEnabled = false
+    }
+
+    /// Go to the window that already has this session. Nothing is started.
+    @objc private func jumpToSession() {
+        guard let key = key else { return }
+        onSend("session-focus", ["key": key])
+        if let label = session?.jump?.label, !label.isEmpty {
+            status?.stringValue = "正在切到 \(label)…"
+        }
+        jumpButton?.isEnabled = false
+    }
+
+    /// Build the popover and report what it says, without showing it.
+    ///
+    /// The popup is the one part of this helper that cannot be checked by reading
+    /// a JSON dump, and it is also the part most likely to break silently (a
+    /// missing button is not a crash). So building it is itself a check.
     func testingSnapshot(state: HubState?) -> [String] {
-        _ = build()
-        // The same lookup the live window uses, keyed off whatever the snapshot
-        // has: an open conversation, one coming up, or one that failed.
-        let key = (state?.chats ?? []).first?.key ?? state?.opening?.key ?? (state?.failures ?? []).first?.key
-        self.key = key
-        self.chat = chatFor(state, key: key)
-        self.opening = openingFor(state, key: key)
-        self.failure = failureFor(state, key: key)
+        popover = build()
+        // Keyed off the snapshot the same way the live popup is, farthest fallback
+        // last: a row, a start still coming up, or one that failed.
+        key = (state?.sessions ?? []).first?.key ?? state?.opening?.key ?? (state?.failures ?? []).first?.key
+        adopt(state)
         renderContent()
         var out: [String] = []
         out.append("TITLE \(header?.stringValue ?? "")")
         out.append("STATUS \(status?.stringValue ?? "")")
-        out.append("PLACEHOLDER \(input?.placeholderString ?? "")")
-        out.append("SENDENABLED \(send?.isEnabled == true ? 1 : 0)")
-        out.append("STOPENABLED \(stop?.isEnabled == true ? 1 : 0)")
-        out.append("RETRYENABLED \(retry?.isEnabled == true ? 1 : 0)")
-        out.append("PERMVISIBLE \(permissions?.isHidden == true ? 0 : 1)")
-        for row in permissions?.arrangedSubviews ?? [] {
-            for view in (row as? NSStackView)?.arrangedSubviews ?? [] {
-                if let button = view as? PayloadButton {
-                    out.append("BUTTON \(button.title) -> \(button.payload.joined(separator: "|"))")
-                } else if let label = view as? NSTextField {
-                    out.append("PROMPT \(label.stringValue)")
-                }
+        for row in details?.arrangedSubviews ?? [] {
+            let fields = (row as? NSStackView)?.arrangedSubviews.compactMap { ($0 as? NSTextField)?.stringValue } ?? []
+            if fields.count == 2 {
+                out.append("DETAIL \(fields[0]) \(fields[1])")
             }
         }
+        out.append("OPEN \(openButton?.isHidden == true ? 0 : 1) \(openButton?.title ?? "") \(openButton?.isEnabled == true ? "enabled" : "disabled")")
+        out.append("JUMP \(jumpButton?.isHidden == true ? 0 : 1) \(jumpButton?.title ?? "") \(jumpButton?.isEnabled == true ? "enabled" : "disabled")")
+        out.append("NOTE \(note?.isHidden == true ? 0 : 1) \(note?.stringValue ?? "")")
+        out.append("POPOVER \(popover != nil ? 1 : 0) \(popover?.behavior == .transient ? "transient" : "other")")
         return out
     }
 
-    /// Build the window once and keep it: a panel that is rebuilt on every reply
-    /// loses the scroll position and the selection, which is most of reading.
-    private func build() -> NSPanel {
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 440, height: 520),
-            styleMask: [.titled, .closable, .resizable, .utilityWindow],
-            backing: .buffered,
-            defer: false
-        )
-        panel.title = "会话"
-        panel.isReleasedWhenClosed = false
-        // Above other windows on purpose: it is opened *from* the menu bar, and
-        // losing it behind the DSH window it is about would defeat the point.
-        panel.level = .floating
-        panel.hidesOnDeactivate = false
-        panel.center()
+    /// Draw the built popover into a PNG.
+    ///
+    /// `--dump-window` proves the controls and their text exist; it cannot say
+    /// whether the thing they live in *looks* like anything. This can, and it is
+    /// how a layout change is reviewed without a person in front of a menu bar —
+    /// the surface is drawn offscreen, so no window ever appears.
+    func renderSnapshot(state: HubState?, to path: String) -> String? {
+        popover = build()
+        key = (state?.sessions ?? []).first?.key ?? state?.opening?.key ?? (state?.failures ?? []).first?.key
+        adopt(state)
+        renderContent()
+        guard let view = popover?.contentViewController?.view else { return nil }
+        // The size it would actually be: the popover takes its frame from
+        // `fittingSize`, so rendering at any other size would be reviewing a
+        // layout nobody sees.
+        view.frame = NSRect(origin: .zero, size: view.fittingSize)
+        view.layoutSubtreeIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        guard let data = rep.representation(using: .png, properties: [:]) else { return nil }
+        guard (try? data.write(to: URL(fileURLWithPath: path))) != nil else { return nil }
+        return "\(Int(view.bounds.width))x\(Int(view.bounds.height))"
+    }
+
+    /// Build the popover once and keep it: rebuilt on every poll, it would lose
+    /// the selection, which is most of reading.
+    private func build() -> NSPopover {
+        let popover = NSPopover()
+        // `.transient` is the whole difference from a panel: it closes when the
+        // person looks away or clicks elsewhere, without a close button to hunt
+        // for. `.semitransient` would survive that and linger on top of whatever
+        // they moved to.
+        popover.behavior = .transient
+        popover.animates = true
+
+        let content = FlippedView()
+        content.frame = NSRect(x: 0, y: 0, width: 360, height: 300)
+        // Stated rather than inherited. `leading`/`trailing` resolve against this,
+        // and an offscreen render of this binary — no bundle, no localization —
+        // resolved them right-to-left, which put the title and the rows on the
+        // wrong side.
+        content.userInterfaceLayoutDirection = .leftToRight
 
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .width
         root.spacing = 8
-        root.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+        root.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
         root.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(root)
 
+        // The head: what this is, and what it is doing. Both on one line's worth
+        // of space, because a popup that opens with a paragraph at the top spends
+        // its height on the wrong thing.
         let header = NSTextField(labelWithString: "会话")
         header.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         header.lineBreakMode = .byTruncatingTail
         self.header = header
 
-        let status = NSTextField(labelWithString: "")
+        let status = NSTextField(wrappingLabelWithString: "")
         status.font = NSFont.systemFont(ofSize: 11)
         status.textColor = NSColor.secondaryLabelColor
-        status.lineBreakMode = .byTruncatingTail
+        // A failure reason is a *sentence*, and the whole point of this surface is
+        // that it says what went wrong: one truncated line ("… in use by ano…")
+        // is the same as saying nothing.
+        //
+        // Measured offscreen rather than assumed: `lineBreakMode = .byTruncatingTail`
+        // on an `NSTextField` means **one line**, whatever `maximumNumberOfLines`
+        // says. The wrap-and-truncate recipe is the cell's own flags below, and
+        // setting `wraps` resets `lineBreakMode`, so it is not set here at all.
+        status.usesSingleLineMode = false
+        status.maximumNumberOfLines = 4
+        status.cell?.wraps = true
+        status.cell?.truncatesLastVisibleLine = true
+        status.preferredMaxLayoutWidth = 320
         self.status = status
 
-        let transcript = NSTextView()
-        transcript.isEditable = false
-        transcript.isSelectable = true
-        transcript.drawsBackground = false
-        transcript.textContainerInset = NSSize(width: 6, height: 8)
-        transcript.autoresizingMask = [.width]
-        transcript.isVerticallyResizable = true
-        transcript.isHorizontallyResizable = false
-        transcript.textContainer?.widthTracksTextView = true
-        transcript.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-        self.transcript = transcript
+        let head = NSStackView(views: [header, status])
+        head.orientation = .vertical
+        head.alignment = .leading
+        head.spacing = 1
+        // Both labels get the width they will actually be drawn at, or a wrapping
+        // label reports the height of one long line and is then squeezed.
+        header.widthAnchor.constraint(equalTo: head.widthAnchor).isActive = true
+        status.widthAnchor.constraint(equalTo: head.widthAnchor).isActive = true
 
-        let scroll = NSScrollView()
-        scroll.documentView = transcript
-        scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
-        scroll.borderType = .noBorder
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
-        scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
-        scroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        self.scroll = scroll
+        let details = NSStackView()
+        details.orientation = .vertical
+        details.alignment = .width
+        details.spacing = 4
+        self.details = details
 
-        let permissions = NSStackView()
-        permissions.orientation = .vertical
-        permissions.alignment = .leading
-        permissions.spacing = 4
-        permissions.isHidden = true
-        self.permissions = permissions
+        let note = NSTextField(wrappingLabelWithString: "")
+        note.font = NSFont.systemFont(ofSize: 11)
+        note.textColor = NSColor.secondaryLabelColor
+        note.usesSingleLineMode = false
+        note.cell?.wraps = true
+        note.preferredMaxLayoutWidth = 320
+        note.isHidden = true
+        self.note = note
 
-        let input = NSTextField()
-        input.placeholderString = "回复…（回车发送）"
-        input.target = self
-        input.action = #selector(sendPrompt)
-        input.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        self.input = input
+        let openButton = NSButton(title: "在 cmux 中打开", target: self, action: #selector(openSession))
+        openButton.bezelStyle = .rounded
+        openButton.controlSize = .small
+        openButton.isHidden = true
+        self.openButton = openButton
 
-        let send = NSButton(title: "发送", target: self, action: #selector(sendPrompt))
-        send.bezelStyle = .rounded
-        send.keyEquivalent = "\r"
-        self.send = send
+        let jumpButton = NSButton(title: "跳转", target: self, action: #selector(jumpToSession))
+        jumpButton.bezelStyle = .rounded
+        jumpButton.controlSize = .small
+        jumpButton.isHidden = true
+        self.jumpButton = jumpButton
 
-        let inputRow = NSStackView(views: [input, send])
-        inputRow.orientation = .horizontal
-        inputRow.spacing = 6
-        inputRow.alignment = .centerY
+        let goRow = NSStackView(views: [openButton, jumpButton])
+        goRow.orientation = .horizontal
+        goRow.alignment = .leading
+        goRow.spacing = 6
+        goRow.isHidden = true
+        self.goRow = goRow
 
-        let stop = NSButton(title: "停止", target: self, action: #selector(stopConversation))
-        stop.bezelStyle = .rounded
-        self.stop = stop
-        let retry = NSButton(title: "重试", target: self, action: #selector(retryConversation))
-        retry.bezelStyle = .rounded
-        retry.isEnabled = false
-        self.retry = retry
-        let copyResume = NSButton(title: "复制续接命令", target: self, action: #selector(copyResume))
-        copyResume.bezelStyle = .rounded
-        self.copyResumeButton = copyResume
-        let copyCwd = NSButton(title: "复制目录", target: self, action: #selector(copyCwd))
-        copyCwd.bezelStyle = .rounded
-        self.copyCwdButton = copyCwd
-        let dsh = NSButton(title: "打开 DSH", target: self, action: #selector(focusDsh))
-        dsh.bezelStyle = .rounded
-
-        let actions = NSStackView(views: [stop, retry, copyResume, copyCwd, dsh])
-        actions.orientation = .horizontal
-        actions.spacing = 6
-        actions.alignment = .centerY
-
-        for view in [header, status, scroll, permissions, inputRow, actions] {
+        for view in [head, details, note, goRow] {
             root.addArrangedSubview(view)
         }
 
-        panel.contentView?.addSubview(root)
-        if let content = panel.contentView {
-            NSLayoutConstraint.activate([
-                root.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                root.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                root.topAnchor.constraint(equalTo: content.topAnchor),
-                root.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            ])
+        // Every row fills the width, and says so. `alignment = .width` alone left
+        // the position of a narrower row undecided, and the layout engine resolved
+        // it to the *trailing* edge in an offscreen render.
+        for view in [head, details, note, goRow] {
+            view.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24).isActive = true
         }
-        return panel
+
+        NSLayoutConstraint.activate([
+            root.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            root.topAnchor.constraint(equalTo: content.topAnchor),
+            root.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            content.widthAnchor.constraint(equalToConstant: 360),
+        ])
+
+        let controller = NSViewController()
+        controller.view = content
+        popover.contentViewController = controller
+        return popover
     }
 }
 
@@ -1023,7 +998,7 @@ if arguments.contains("--version") {
     exit(0)
 }
 if arguments.contains("--help") {
-    print("usage: SessionHubMenuBar [--dir <dir>] [--host-pid <pid>] [--dump] [--dump-window] [--version]")
+    print("usage: SessionHubMenuBar [--dir <dir>] [--host-pid <pid>] [--dump] [--dump-window] [--render <png>] [--version]")
     exit(0)
 }
 
@@ -1053,6 +1028,18 @@ if let fromEnvironment = ProcessInfo.processInfo.environment["DSH_SESSION_HUB_ME
 
 let statePath = directory.appendingPathComponent("state.json")
 
+if arguments.contains("--render"), let outIndex = arguments.firstIndex(of: "--render"), outIndex + 1 < arguments.count {
+    MainActor.assumeIsolated {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.accessory)
+        let state = (try? Data(contentsOf: statePath)).flatMap { try? JSONDecoder().decode(HubState.self, from: $0) }
+        let app = MenubarApp(directory: directory, hostPid: nil)
+        let size = app.renderSessionDetail(state, to: arguments[outIndex + 1])
+        print(size == nil ? "RENDER failed" : "RENDER \(size!) \(arguments[outIndex + 1])")
+    }
+    exit(0)
+}
+
 if arguments.contains("--dump-window") {
     MainActor.assumeIsolated {
         // Constructing a panel needs an application object, but this mode never
@@ -1061,7 +1048,7 @@ if arguments.contains("--dump-window") {
         NSApp.setActivationPolicy(.accessory)
         let state = (try? Data(contentsOf: statePath)).flatMap { try? JSONDecoder().decode(HubState.self, from: $0) }
         let app = MenubarApp(directory: directory, hostPid: nil)
-        for line in app.conversationSnapshot(state) {
+        for line in app.sessionDetailSnapshot(state) {
             print(line)
         }
     }
@@ -1077,31 +1064,16 @@ if arguments.contains("--dump") {
     for session in state?.sessions ?? [] {
         let lines = sessionLines(
             session,
-            chat: chatFor(state, key: session.key),
+            opening: openingFor(state, key: session.key),
             failure: failureFor(state, key: session.key)
         )
         print("SESSION \(lines.first)")
         print("SESSION2 \(lines.second)")
-        if session.canChat == true { print("CANCHAT \(session.key ?? "")") }
-    }
-    for (chat, pending) in pendingDecisions(state) {
-        print("DECISION \(pending.toolCall?.title ?? pending.toolCall?.kind ?? "tool") | \(chat.title ?? chat.key ?? "")")
-        for option in pending.options ?? [] {
-            print("OPTION \(option.name ?? option.optionId)")
-        }
-    }
-    for chat in state?.chats ?? [] {
-        print(
-            "CHAT \(chat.key ?? "") | "
-                + conversationStatus(
-                    chat,
-                    opening: openingFor(state, key: chat.key),
-                    failure: failureFor(state, key: chat.key)
-                )
-        )
-        for line in transcriptText(chat).string.split(separator: "\n", omittingEmptySubsequences: false) {
-            print("T|\(line)")
-        }
+        // What the row's popup would offer, named the same way the buttons are,
+        // so the dump says what a person could do without drawing a window.
+        if session.canOpen == true { print("OPEN \(session.key ?? "") \(openButtonTitle(hasCmux: state?.cmux == true))") }
+        if let label = session.jump?.label, !label.isEmpty { print("JUMP \(session.key ?? "") 跳到 \(label)") }
+        if let reason = blockedReason(session.blocked) { print("BLOCKED \(session.key ?? "") \(reason)") }
     }
     for environment in environmentLines(state) {
         print("ENV \(environment.active ? "*" : " ") \(environment.label)")

@@ -122,21 +122,6 @@ for (const id of ["dsh", "claude", "codex", "gemini", "pi", "opencode"]) {
   adapters[id] = (await import(`../sources/${id}.js`)).default;
 }
 
-// A dialect may declare how to start its ACP server. The declaration is what the
-// panel reads to decide whether a row can be chatted with here, so an unrunnable
-// one would offer a chat that fails on the first click.
-let acpDeclared = 0;
-for (const id of Object.keys(adapters)) {
-  const declared = adapters[id]?.acp;
-  if (declared === undefined) continue;
-  acpDeclared += 1;
-  assert.equal(typeof declared.command, "string", `${id}: acp.command must be a string`);
-  assert.ok(declared.command !== "", `${id}: acp.command must not be empty`);
-  assert.ok(Array.isArray(declared.args), `${id}: acp.args must be an array`);
-  for (const arg of declared.args) assert.equal(typeof arg, "string", `${id}: every acp arg must be a string`);
-}
-assert.ok(acpDeclared > 0, "at least one agent must declare an ACP server, or the feature has no way in");
-
 for (const card of list.body.sessions) {
   const plan = adapters[card.agent]?.openPlan?.(card);
   if (plan === undefined) continue;
@@ -248,6 +233,18 @@ for (const agent of agents) {
         role = heading[1] === "User" ? "user" : heading[1] === "Assistant" ? "assistant" : "compacted";
         at = heading[2] ?? null;
         collapsed = heading[3] === undefined ? null : Number(heading[3]);
+        continue;
+      }
+      // And the third kind: what an app handed the model, which is a boundary in
+      // its own right rather than something the agent said.
+      const context = /^## App context(?: · ([^·]+?))?(?: · ([^·]+?))?$/.exec(line.trim());
+      if (context !== null) {
+        flush();
+        const [first, second] = [context[1] ?? null, context[2] ?? null];
+        const loneStamp = second === null && first !== null && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(first);
+        role = "context";
+        at = second ?? (loneStamp ? first : null);
+        collapsed = null;
         continue;
       }
       if (role !== null) lines.push(line);
@@ -400,5 +397,66 @@ mod.apply({
     },
   },
 });
+
+/* ------------------------------------------------------------------ *
+ * The heading rules, stated against text
+ * ------------------------------------------------------------------ */
+
+// A real session may carry none of these, so the rules are checked against text
+// rather than against whichever conversation happens to be on this machine.
+{
+  const { messagesFrom } = mod.__test;
+  const split = messagesFrom(
+    [
+      "# Session: fixture",
+      "",
+      "## User · 2026-10-02 10:00",
+      "",
+      "第一个请求",
+      "",
+      "## Assistant · 2026-10-02 10:01",
+      "",
+      "## 场景路由 是消息里的标题，不是边界",
+      "> tool: `Read`",
+      "",
+      "## App context · visualization · 2026-10-02 10:02",
+      "",
+      "```json",
+      '{"state":{"project":"coffee"}}',
+      "```",
+      "",
+      "## App context · mcp_app",
+      "",
+      "用户已在目录中选择 Skill。",
+      "",
+      "## App context · 2026-10-02 10:03",
+      "",
+      "只有时间的那一种",
+      "",
+      "## Compacted · 2026-10-02 10:30 · 2735 tokens",
+      "",
+      "摘要",
+    ].join("\n"),
+  );
+
+  assert.deepEqual(
+    split.map((message) => message.role),
+    ["user", "assistant", "context", "context", "context", "compacted"],
+    "each heading kind must become exactly one turn, and a markdown heading inside a message must not",
+  );
+  assert.equal(split[1].text.includes("场景路由"), true, "a `## …` heading that is not one of ours stays in the message");
+  assert.equal(split[1].text.includes("> tool: `Read`"), true, "and so does a tool line under it");
+  assert.equal(split[2].source, "visualization", "an app context turn must carry where it came from");
+  assert.equal(split[2].at, "2026-10-02 10:02", "and when");
+  assert.equal(split[2].text.includes('"project":"coffee"'), true, "and what it carried");
+  assert.equal(split[3].source, "mcp_app", "a second source is named as itself");
+  assert.equal(split[3].at, null, "and a turn with no stamp has none, rather than a wrong one");
+  assert.equal(split[4].source, null, "a lone timestamp must not be mistaken for a source");
+  assert.equal(split[4].at, "2026-10-02 10:03", "it is read as the time");
+  assert.equal(split[5].collapsed, 2735, "the compaction count still parses");
+  console.log(
+    `  turns: ${split.length} headings, ${split.filter((message) => message.role === "context").length} of them handed over by an app`,
+  );
+}
 
 console.log("\nsmoke: all assertions passed");

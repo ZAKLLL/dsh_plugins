@@ -359,6 +359,30 @@ export function handoffName(card) {
 }
 
 /**
+ * The prompt a hand-off cites: the mention the agent should follow, then what
+ * to do once it has read it.
+ *
+ * The mention is whatever the caller already resolved, so this helper never
+ * decides the grammar — the path and the card only supply the context lines.
+ * The wording names the *original* store explicitly, because that is the whole
+ * difference between this and dropping an exported transcript in the workspace.
+ *
+ * @param card - the session being handed over.
+ * @param mention - the `@…` reference to insert into the draft.
+ * @param path - the store artifact that mention points at, for the file line.
+ * @returns the prompt body, mention first.
+ */
+export function handoffPrompt(card, mention, path) {
+  return [
+    `引用 ${card.agentLabel} 的会话「${card.title}」（原始文件 ${path || card.file}），`,
+    "请直接读原始会话文件，判断那段对话进行到哪一步，然后在这里继续推进它的工作。",
+    `引用：${mention}`,
+    `- 项目：${card.cwd ?? "unknown"}`,
+    `- 原始存储：${path || card.file}`,
+  ].join("\n");
+}
+
+/**
  * Write a portable copy of a session into `dir` and describe it.
  *
  * This is what an adapter uses when its store is not a single attachable file —
@@ -393,6 +417,23 @@ export function stampOf(ms) {
 export function turnHeading(role, at) {
   const stamp = stampOf(at);
   return stamp === null ? `## ${role}` : `## ${role} · ${stamp}`;
+}
+
+/**
+ * Context the *app* put into the conversation, rather than the person.
+ *
+ * Codex hands a widget's saved state and an MCP app's message to the model as a
+ * synthetic `untrusted_input` tool call, so a transcript built from `role`
+ * alone drops them silently. What they carry — which project, which option an
+ * app is asking about — is exactly what a later reader needs in order to
+ * explain why the model answered the way it did.
+ */
+export function appContextHeading(source, at) {
+  const parts = ["App context"];
+  if (typeof source === "string" && source !== "") parts.push(source);
+  const stamp = stampOf(at);
+  if (stamp !== null) parts.push(stamp);
+  return `## ${parts.join(" · ")}`;
 }
 
 /**

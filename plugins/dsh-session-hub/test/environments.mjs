@@ -331,6 +331,22 @@ check(
   switched.body.active.checking === true,
   "a machine still being probed must say so, not report a failure it has not seen",
 );
+// A store read that lands in that window is refused — this machine's sessions
+// must never be shown under another machine's name — but the refusal has to
+// carry *why*: "has not answered yet" is not "answered badly", and a client that
+// cannot tell them apart draws the second one, in red, under a banner still
+// saying the first. Measured: 「失败：resolving pro14…」.
+const racingRead = await call({ op: "list" });
+check(racingRead.body.ok === false, `a read that races the switch must be refused: ${JSON.stringify(racingRead.body).slice(0, 300)}`);
+check(
+  racingRead.body.code === "connecting",
+  `and must say it is only still connecting: ${JSON.stringify(racingRead.body.code)}`,
+);
+check(
+  racingRead.body.sessions === undefined,
+  "while still not carrying this machine's sessions as if they were remote",
+);
+
 // The choice lands before the network answers, so the verdict on reachability is
 // the business of the action whose whole purpose is the answer.
 const probedUnreachable = await call({ op: "environment", action: "probe" });
@@ -367,6 +383,10 @@ check(
   "a refused read must not carry this machine's sessions as if they were remote",
 );
 check(remoteList.body.environment?.id === "unreachable", "the refusal must name the environment that failed");
+check(
+  remoteList.body.code === "unreachable",
+  `and the same refusal, once answered badly, must be a verdict rather than a wait: ${JSON.stringify(remoteList.body.code)}`,
+);
 
 const remoteConfig = await call({ op: "config", action: "list" });
 check(remoteConfig.body.ok === false, "config reads are refused too, since they would touch the wrong machine");
@@ -424,7 +444,13 @@ check(
 );
 
 const BOX = "hub-test-box.invalid";
-const added = await call({ op: "hosts", action: "save", alias: BOX, label: "Test box", home: "/home/tester" });
+const added = await call({
+  op: "hosts",
+  action: "save",
+  alias: BOX,
+  label: "Test box",
+  home: "/home/tester",
+});
 check(added.body.ok === true, `saving a machine must work: ${JSON.stringify(added.body).slice(0, 200)}`);
 check(
   added.body.environments.some((entry) => entry.id === BOX),

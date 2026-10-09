@@ -183,11 +183,7 @@ function textOf(node) {
  */
 process.env.DSH_SESSION_HUB_HOME = await mkdtemp(join(tmpdir(), "dsh-session-hub-state-"));
 
-// The ACP path is exercised end to end with the fake server: no network, no real
-// agent, but the same `chat` op the panel calls.
-process.env.DSH_SESSION_HUB_ACP = JSON.stringify([process.execPath, join(HERE, "fake-acp.mjs")]);
-
-/** Stand-in for the Host's session store, so an opened chat has somewhere to render. */
+/** Stand-in for the Host's session store, so a session handed to the panel has somewhere to render. */
 const viewSessions = [];
 const fakeSessions = {
   create(id, options) {
@@ -309,6 +305,15 @@ const FAKE_MESSAGES = {
       at: "2026-10-02 10:02",
       collapsed: null,
     },
+    {
+      // What a widget handed the model: not a turn by either speaker, and the
+      // reason the reader has a third kind at all.
+      role: "context",
+      source: "visualization",
+      text: '```json\n{"path":"/tmp/…/conversation-ui-demo.html","state":{"project":"coffee","committed":true}}\n```',
+      at: "2026-10-02 10:03",
+      collapsed: null,
+    },
     { role: "compacted", text: "CTX-SUMMARY-这段应该初始隐藏", at: "2026-10-02 10:30", collapsed: 2735 },
     { role: "user", text: "第二个请求", at: "2026-10-02 11:00", collapsed: null },
     { role: "assistant", text: "第二个最终回答", at: "2026-10-02 11:01", collapsed: null },
@@ -324,10 +329,20 @@ const FAKE_MESSAGES = {
  * back to opening something local — reachable in a test at all.
  */
 let answerAsRemote = false;
+/** Answer `list` with one row that has nothing that can open it (see below). */
+let answerListAsBlocked = false;
 /** Overrides the reported active environment, so one render can be a dial-in. */
 let envActive = null;
-
-const openedChatKeys = new Set();
+/**
+ * A `list` that is refused while the machine is still being dialled, and answers
+ * once it has: `"refused"` then `"answered"` is the case where a reader races the
+ * switch, which is every switch.
+ */
+let answerListAsConnecting = null;
+/** Every `list` the client sent, so a retry can be counted rather than assumed. */
+let listCalls = 0;
+/** What each of those was answered with, in order (see `answerListAsConnecting`). */
+const listModes = [];
 
 /**
  * Every `open` op the client sent, in order.
@@ -348,10 +363,6 @@ const stubFetch = async (url, init) => {
         return {};
       }
     })();
-    // Remembered so the test can close the conversation it opened: the ACP server
-    // is a real child process, and Node will not exit while one is alive.
-    if (payload.op === "chat" && payload.action !== "stop") openedChatKeys.add(payload.key ?? "");
-
     if (payload.op === "environment" && answerAsRemote) {
       return Response.json({
         ok: true,
@@ -368,6 +379,7 @@ const stubFetch = async (url, init) => {
     // this machine's process table being involved at all.
     if (payload.op === "kill") {
       killCalls.push(payload);
+      if (killFailure !== null) return Response.json(killFailure.body, { status: killFailure.status });
       return Response.json({ ok: true, key: payload.key, pid: 4242, agent: "claude", agentLabel: "Claude Code" });
     }
     // A native answer is answered here too, so the assertion can be about what
@@ -388,6 +400,84 @@ const stubFetch = async (url, init) => {
     }
     if (payload.op === "open" && answerOpenAsCommand !== null && payload.launch !== true) {
       return Response.json({ ok: true, kind: "terminal-command", command: answerOpenAsCommand, cwd: "/tmp", sessionId: "s" });
+    }
+    // The row the panel used to offer a button for and then refuse: a session
+    // that belongs to an application on another machine, where the agent server
+    // cannot run either. The Host sends the facts and no ways at all — the words
+    // belong to the client, and the client is what this exercises.
+    if (payload.op === "list") {
+      listCalls += 1;
+      listModes.push(answerListAsConnecting);
+    }
+    if (payload.op === "list" && answerListAsConnecting === "refused") {
+      return Response.json({ ok: false, code: "connecting", error: "resolving fake…" });
+    }
+    if (payload.op === "list" && answerListAsConnecting === "answered") {
+      return Response.json({
+        ok: true,
+        generatedAt: Date.now(),
+        runningCount: 0,
+        cmux: false,
+        pins: [],
+        agents: [{ id: "dsh", label: "DSH" }],
+        sessions: [
+          {
+            // A DSH row on purpose: an earlier section of this file clicks the
+            // DSH agent filter, and a row of another agent would be filtered out
+            // of `visible` and never render at all.
+            key: "dsh:/tmp/after-the-wait.jsonl",
+            agent: "dsh",
+            agentLabel: "DSH",
+            title: "came back after the wait",
+            project: "after-the-wait",
+            cwd: "/tmp/after-the-wait",
+            file: "/tmp/after-the-wait/session.v4.jsonl.zstd",
+            sessionId: "after-the-wait-1",
+            createdAt: Date.now() - 60_000,
+            updatedAt: Date.now() - 60_000,
+            bytes: 10,
+            messages: 1,
+            partial: false,
+            subagent: false,
+            depth: 0,
+            resumeCommand: null,
+            ways: [],
+            blocked: null,
+          },
+        ],
+      });
+    }
+    if (payload.op === "list" && answerListAsBlocked) {
+      return Response.json({
+        ok: true,
+        runningCount: 0,
+        cmux: true,
+        pins: [],
+        sessions: [
+          {
+            key: "dsh:/tmp/blocked-dsh.jsonl",
+            agent: "dsh",
+            agentLabel: "DSH",
+            title: "belongs to that machine",
+            project: "215workspace",
+            cwd: "/home/jiakui.zhang/215workspace",
+            file: "/home/jiakui.zhang/.dsh/sessions/x/session.v4.jsonl.zstd",
+            sessionId: "blocked-dsh-1",
+            createdAt: Date.now() - 60_000,
+            updatedAt: Date.now() - 60_000,
+            bytes: 10,
+            messages: 1,
+            partial: false,
+            subagent: false,
+            depth: 0,
+            resumeCommand: null,
+            ways: [],
+            // Facts only: the client owns the wording, and there is no second
+            // half to explain now that the ACP server is gone.
+            blocked: { clientOwned: true, remote: true },
+          },
+        ],
+      });
     }
     if (payload.op === "preview") {
       return Response.json({ ok: true, runningCount: 2, sessions: [FAKE_LIVE, FAKE_LIVE_PLAIN] });
@@ -442,6 +532,8 @@ assert.deepEqual([...plugin.inject], ["slots", "locale"]);
  * ------------------------------------------------------------------ */
 
 const registered = new Map();
+/** The dictionaries the bundle registers, kept so the copy itself can be checked. */
+const registeredLocales = new Map();
 /** Keyed by slot name *and* cell key: the right-Sidebar body and its chip share one key. */
 const slotId = (options) => `${options.name}#${options.key ?? options.id}`;
 /**
@@ -504,6 +596,13 @@ let answerOpenAsCommand = null;
 let answerOpenAsCmxFailed = null;
 /** Every `kill` op the client sent, in order. */
 const killCalls = [];
+/**
+ * When set, the next `kill` answers this way instead. Used with a 500 to hold the
+ * one thing the route does that the client must not misreport: a server-side
+ * throw still carries `{ok:false, error}` in the body, and the reason in it is
+ * the whole message.
+ */
+let killFailure = null;
 
 function makeContext() {
   const ctx = {
@@ -524,7 +623,13 @@ function makeContext() {
       }
       fn(scope);
     },
-    locale: { register: () => () => {}, bind: () => (key) => key },
+    locale: {
+      register: (namespace, dictionaries) => {
+        registeredLocales.set(namespace, dictionaries);
+        return () => {};
+      },
+      bind: () => (key) => key,
+    },
     get: () => undefined,
   };
   return ctx;
@@ -668,11 +773,35 @@ assert.ok(groupActions.length > 0, "every project header must carry its controls
 assert.equal(groupActions.length, groups.length, "one control cluster per project header");
 for (const cluster of groupActions) {
   const controls = flatten(cluster).filter((node) => node.type === "button");
-  assert.equal(controls.length, 4, "a project header must offer editor, new-session, pin and delete");
+  const titles = controls.map((control) => String(control.props.title ?? ""));
   assert.ok(
     controls.every((control) => typeof control.props.title === "string" && control.props.title !== ""),
-    "every project control needs a tooltip",
+    `every project control needs a tooltip: ${JSON.stringify(titles)}`,
   );
+  // Pin and delete are always offered. The other two need a project directory on
+  // *this* machine: a session whose workspace is gone (or that never had one) has
+  // nothing to open in an editor and nowhere to start a new session, and the
+  // header must not offer a button that can only fail.
+  assert.ok(
+    titles.includes("pinProject") || titles.includes("unpinProject"),
+    `every project header must be pinnable: ${JSON.stringify(titles)}`,
+  );
+  assert.ok(titles.includes("removeGroup"), `and removable: ${JSON.stringify(titles)}`);
+  assert.ok(
+    controls.length === 2 || controls.length === 4,
+    `a project header offers pin and delete, plus editor and new-session when the directory exists: ${JSON.stringify(titles)}`,
+  );
+  if (controls.length === 4) {
+    assert.ok(
+      titles.includes("openInVscode") && titles.includes("newSession"),
+      `the other two are the editor and a new session: ${JSON.stringify(titles)}`,
+    );
+  } else {
+    assert.ok(
+      !titles.includes("openInVscode") && !titles.includes("newSession"),
+      `a group with no directory must not offer a button that needs one: ${JSON.stringify(titles)}`,
+    );
+  }
 }
 
 // Every project header states when that project was last touched, so a
@@ -689,13 +818,15 @@ for (const node of groupTimes) {
 }
 
 // ---- what a drag actually carries ----------------------------------
-// The composer inserts `text/plain` literally, and the attachment layer takes
-// any `Files` item — so a payload that only names the store reads as a stray
-// file name. This drives the real handler and inspects what it sets.
+// A dropped `File` has no path — the browser never gives a synthetic file one —
+// so the composer could only ever show its name, and the agent got an export
+// instead of the store its own agent wrote. The payload is therefore the
+// artifact path written as a reference, plus the prompt that says to read it.
+// This drives the real handler against the real Host route and inspects it.
 const dragRow = rows[0];
 assert.ok(dragRow, "a row is needed to test the drag payload");
 
-// Hover first: `dragstart` cannot await, so the transcript has to be cached
+// Hover first: `dragstart` cannot await, so the hand-off has to be cached
 // before the drag begins. That ordering is the whole point of the prefetch.
 const transferFor = (captured) => ({
   effectAllowed: null,
@@ -712,25 +843,98 @@ for (let attempt = 0; attempt < 40; attempt += 1) {
   captured.plain = null;
   captured.files.length = 0;
   dragRow.props.onDragStart({ dataTransfer: transferFor(captured) });
-  if (captured.files.length > 0) break;
+  // The Host's own prompt is the signal the prefetch landed; the fallback is
+  // the one-line `@path` form, so waiting for the long form is what proves the
+  // ordering was exercised rather than skipped.
+  if (typeof captured.plain === "string" && captured.plain.includes("\n")) break;
 }
 
 assert.equal(typeof captured.plain, "string", "a drag must set a text payload");
 assert.ok(
-  !/^\(history still loading|.*\.jsonl/m.test(captured.plain) || captured.plain.startsWith("# Session:"),
-  `the text payload must be the history, not a path: ${captured.plain.slice(0, 120)}`,
+  captured.plain.includes("@"),
+  `the payload must cite the store as a reference: ${captured.plain.slice(0, 160)}`,
 );
 assert.ok(
-  captured.plain.startsWith("# Session:"),
-  `the prefetched history must be what the drag carries: ${captured.plain.slice(0, 120)}`,
+  !/\(history still loading/.test(captured.plain),
+  "a drag must never carry the old loading placeholder",
 );
-assert.equal(captured.files.length, 1, "and it must also offer the history as a file");
-assert.ok(
-  captured.files[0].name.endsWith(".md") && !/^claude-|^codex-|^dsh-/.test(captured.files[0].name),
-  `the attachment must be named after the session, not the store: ${captured.files[0].name}`,
-);
-assert.ok(captured.files[0].size > 0, "the attachment must not be empty");
-console.log(`drag: ${captured.files[0].name} (${captured.files[0].size} bytes), text payload is the history`);
+assert.equal(captured.files.length, 0, "a drag must not attach a nameless file blob");
+assert.ok(captured.plain.length > 0, "the payload must not be empty");
+console.log(`drag: ${captured.plain.split("\n")[0].slice(0, 90)}`);
+
+// ---- the `@` button and a drag must produce the same thing ----------
+// They are the same verb: one payload, one resolver. The button used to write a
+// native DSH mention that arrived as plain text (`@[label](dsh-session:…)`) and
+// so carried no path at all; now it asks the Host for the same hand-off the drag
+// carries. The bug this guards is subtler than a wrong string, though: a caret
+// insertion can be *refused* by the composer (revision moved, phase locked), and
+// the old helper read a promise as a boolean — `=== true` — so the refusal was
+// swallowed and a whole-draft fallback ran invisibly. These drive the real
+// handler with a stub composer that refuses, to prove the fallback is chosen and
+// reported rather than silently dropped.
+const firstRow = rows[0];
+assert.ok(firstRow, "a row is needed to test the `@` button");
+
+/** A composer stub whose caret insertion is refused, recording the calls. */
+function stubComposer(answer) {
+  const calls = { insert: 0, set: [], rev: 0 };
+  return {
+    calls,
+    actions: {
+      captureInsertion: () => ({ start: 0, end: 0, draftRev: calls.rev++ }),
+      insertText: () => {
+        calls.insert += 1;
+        return answer;
+      },
+      setDraft: (text) => calls.set.push(text),
+    },
+  };
+}
+
+/** The row's `@` button, from a tree rendered with a given composer face. */
+function atButtonIn(tree) {
+  const row = hostElements(tree, "sh-row")[0];
+  assert.ok(row, "the sidebar must render a row");
+  const button = flatten(row).find(
+    (node) => typeof node.type === "string" && node.type === "button" && flatten(node).some((n) => n.props?.children === "@"),
+  );
+  assert.ok(button, "the row must carry its `@` reference button");
+  return button;
+}
+
+{
+  const stub = stubComposer(false);
+  const tree = render(SidebarTab, { sessionId: "selftest", inputActions: stub.actions }).tree;
+  await atButtonIn(tree).props.onClick();
+  assert.equal(stub.calls.insert, 2, "a refused caret insertion must be retried once");
+  assert.equal(stub.calls.set.length, 1, "and then the draft must be replaced instead");
+  assert.ok(
+    stub.calls.set[0].includes("@"),
+    `the replacement must still carry the reference: ${stub.calls.set[0].slice(0, 120)}`,
+  );
+  console.log("at: refused caret insertion fell back to the draft, with the reference intact");
+}
+
+{
+  // The boolean reading was the actual defect: a thenable satisfies `!== false`,
+  // so it must count as accepted rather than trigger a redundant replacement.
+  const stub = stubComposer(Promise.resolve(true));
+  const tree = render(SidebarTab, { sessionId: "selftest", inputActions: stub.actions }).tree;
+  await atButtonIn(tree).props.onClick();
+  assert.equal(stub.calls.insert, 1, "a thenable answer must be accepted on the first attempt");
+  assert.equal(stub.calls.set.length, 0, "and must not trigger the whole-draft fallback");
+  console.log("at: a promise-answering composer is accepted, not mistaken for a refusal");
+}
+
+{
+  // And the happy path must insert at the caret without touching the draft.
+  const stub = stubComposer(true);
+  const tree = render(SidebarTab, { sessionId: "selftest", inputActions: stub.actions }).tree;
+  await atButtonIn(tree).props.onClick();
+  assert.equal(stub.calls.insert, 1, "an accepted insertion must not be retried");
+  assert.equal(stub.calls.set.length, 0, "and must not replace the draft");
+  console.log("at: the `@` button inserts at the caret when the composer accepts");
+}
 
 // Only the topmost group opens by default; the rest start collapsed, or a
 // corpus of hundreds of sessions across dozens of projects is just noise.
@@ -921,6 +1125,28 @@ assert.equal(killCalls.length, 1, "confirming must ask the Host once");
 assert.equal(killCalls[0].key, FAKE_LIVE.key, "and it must ask for the session whose tile was clicked");
 console.log("live/stop: the pid's session is named, nothing is signalled before the confirmation, and the Host is asked once");
 
+// A Host-side throw is answered as `{ok:false, error}` with a 500, and the body
+// is the message. Throwing on the status alone is what once turned a precise
+// "the agent exited (127 — npx: not found) during initialize" into "HTTP 500".
+killFailure = { status: 400, body: { ok: false, code: "in-use", error: 'session "session-80a11642" is already owned by an active write handle' } };
+stop.props.onClick({ stopPropagation: () => {} });
+const failedPrompt = render(Kill, {});
+flatten(failedPrompt.tree)
+  .find((node) => node.type === "button" && textOf(node) === "killAction")
+  .props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 250));
+const failedAgain = render(Kill, {});
+assert.ok(
+  textOf(failedAgain.tree).includes("already owned by an active write handle"),
+  `a 500 with a reason must show the reason, not the status: ${textOf(failedAgain.tree)}`,
+);
+assert.ok(
+  !textOf(failedAgain.tree).includes("HTTP 500"),
+  "the status code is not the message",
+);
+killFailure = null;
+console.log("live/stop: a failure status still shows what the Host actually said");
+
 // ---- the reader -----------------------------------------------------
 // The payload is synthetic (see FAKE_MESSAGES), so the assertions below describe
 // a shape rather than whatever this machine happens to hold.
@@ -950,13 +1176,27 @@ assert.ok(hostElements(reader.tree, "sh-turn-user").length > 0, "user turns must
 for (const who of hostElements(reader.tree, "sh-turn-who").map(textOf)) {
   assert.ok(who.length > 0, "every turn must name its speaker");
 }
+
+// ---- what the app handed the model is not something either speaker said ----
+const contextTurns = hostElements(reader.tree, "sh-turn-context");
+assert.equal(contextTurns.length, 1, "an app context turn must be rendered as its own kind");
+assert.ok(hostElements(reader.tree, "sh-turn-dot-context").length === 1, "and carry its own mark");
+{
+  const spoken = hostElements(reader.tree, "sh-turn-context").flatMap((node) => flatten(node).map(textOf).join(" "));
+  const said = spoken.join("\n");
+  assert.ok(!said.includes("you"), `it must not be attributed to the person, got: ${said}`);
+  // `t()` in this sandbox answers with the key when no dictionary is registered,
+  // so the label is asserted as the key it asks for rather than as copy.
+  assert.ok(said.includes("appContext"), `it must name what it was, got: ${said}`);
+  assert.ok(said.includes("coffee"), "and its payload must stay readable");
+}
 const prose = hostElements(reader.tree, "sh-turn-text").map(textOf).join("\n");
 assert.ok(!/^>\s*tool:/m.test(prose), "no raw tool line may be left in what was said");
 assert.ok(prose.includes("第一个"), "the agent's answer must be shown");
 
 // ---- one turn is a request plus its answer ---------------------------
 const turnGroups = hostElements(reader.tree, "sh-turn-group");
-assert.equal(turnGroups.length, 3, "a request, a compaction and a second request are three turns");
+assert.equal(turnGroups.length, 4, "a request, a compaction, an app context and a second request are four turns");
 assert.ok(
   !prose.includes("CTX-SUMMARY"),
   "a compaction summary starts hidden — it is a seam, not something that was said",
@@ -1006,16 +1246,19 @@ assert.equal(
   2,
   "two bullets must become two items",
 );
+// Two fences in this transcript now: the answer's own code block, and the
+// payload the widget handed over — which is fenced on purpose, because a state
+// snapshot reflowed into prose is a state snapshot nobody can read back.
 const pre = hostElements(reader.tree, "sh-md-pre");
-assert.equal(pre.length, 1, "a fenced block must become one code block");
+assert.equal(pre.length, 2, "each fenced block must become exactly one code block");
+const answerPre = pre.find((node) => textOf(node).includes("const answer = 42;"));
+const statePre = pre.find((node) => textOf(node).includes("committed"));
+assert.ok(answerPre !== undefined, "the answer's code must survive the fence");
 assert.ok(
-  flatten(pre[0]).some((node) => node.type === "code" && textOf(node).includes("const answer = 42;")),
-  "and must keep the code it fenced",
-);
-assert.ok(
-  flatten(pre[0]).some((node) => textOf(node) === "js"),
+  flatten(answerPre).some((node) => textOf(node) === "js"),
   "and label its language",
 );
+assert.ok(statePre !== undefined, "and so must the app's payload");
 
 // Links are rendered, but only for schemes we will actually hand to the OS: a
 // transcript holds whatever the session quoted, `javascript:` included.
@@ -1085,6 +1328,10 @@ assert.equal(typeof readerModel[0].props.title, "string", "with a tooltip");
   assert.ok(picker !== null, "a row with more than one way must open the picker");
   const buttons = hostElements(picker.tree, "sh-way");
   assert.ok(buttons.length >= 2, `the picker must list every way, got ${buttons.length}`);
+  assert.ok(
+    !buttons.some((button) => textOf(button).includes("wayChat")),
+    "the chat way is gone with the ACP half, and must not be offered",
+  );
   for (const button of buttons) {
     assert.equal(typeof button.props.title, "string", "each way needs a tooltip");
     assert.ok(textOf(button).length > 0, "and a label a person can read");
@@ -1102,149 +1349,6 @@ assert.equal(typeof readerModel[0].props.title, "string", "with a tooltip");
   assert.equal(pop.props["aria-modal"], "false", "and must not claim to be modal");
   assert.ok(/min\(240px/.test(String(pop.props.style?.left)), `it must land under the clicked button, got ${pop.props.style?.left}`);
   assert.ok(/min\(326px/.test(String(pop.props.style?.top)), `just below it, got ${pop.props.style?.top}`);
-  // The note is the honest part: the record is not ours — and neither is the
-  // conversation that is already on screen.
-  assert.ok(
-    hostElements(picker.tree, "sh-ways-note").length > 0,
-    "the picker must say that the conversation stays with the agent",
-  );
-/* ---- the dock above the composer ------------------------------------- */
-// "Chat in this window" is only half a feature if nobody can type into it. The
-// conversation renders natively; the input lives in the dock, because a session
-// this plugin created has no driver to route the composer's submit to.
-{
-  // The button's text is label + id concatenated, so match on containment rather
-  // than equality.
-  const chatWay = hostElements(picker.tree, "sh-way").find((button) => textOf(button).includes("wayChat"));
-  assert.ok(chatWay !== undefined, "the picker must offer the chat way for an agent with an ACP server");
-
-  // Mid-flight, not after: a first start on a machine that has never run the
-  // agent can take minutes (an `npx` fetch, then the agent's own profile
-  // install), and silent disabled buttons for that long read as a hang.
-  const opening = chatWay.props.onClick();
-  const openingView = render(WayDialog, {});
-  assert.ok(
-    hostElements(openingView.tree, "sh-ways-busy").length > 0,
-    "while the agent is starting, the picker must say so",
-  );
-  await opening;
-  const created = viewSessions[0];
-  assert.ok(created !== undefined, "opening a chat must create the view session it renders in");
-  assert.equal(created.header.agentPreset !== undefined, true, "and record which agent it came from");
-
-  // ---- the permission question, and the only surface that can answer it ---
-  // DSH's own approval UI routes by *agent scope*, and an ACP conversation has no
-  // DSH agent behind it, so the question has to be asked here. What makes this
-  // worth a render test rather than an op test: the buttons must be the options
-  // the agent offered, and the answer must travel back to the agent.
-  //
-  // Rendered *before* the dock below, because the harness keeps component state
-  // per path across renders: the first render of the panel is the one that can be
-  // seeded. Answering clears it again, so the dock section sees no question.
-  {
-    const chatKey = [...openedChatKeys].at(-1);
-
-    const host = (payload) =>
-      route.fetch(
-        new Request("http://127.0.0.1/api/session-hub", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload),
-        }),
-      );
-
-    const listPending = async () => (await (await host({ op: "chatPermission", action: "list", key: chatKey })).json()).pending ?? [];
-
-    // The agent blocks on this, so the turn is started and left running.
-    const asked = host({ op: "chat", action: "prompt", key: chatKey, text: "permission" });
-    let pending = await listPending();
-    for (let attempt = 0; attempt < 300 && pending.length === 0; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      pending = await listPending();
-    }
-    assert.equal(pending.length, 1, "a permission request must reach the panel's queue");
-
-    // The panel reads its question from the Host, so what is seeded is the real
-    // request rather than a fixture that could drift from it.
-    const panel = render(Bridge, { sessionId: created.id, inputActions: null }, new Map([["null", pending[0]]]));
-    const question = hostElements(panel.tree, "sh-acp-perm");
-    assert.equal(question.length, 1, "a pending question must render above the dock");
-    assert.equal(question[0].props.role, "alertdialog", "and be announced as one");
-
-    const actions = hostElements(panel.tree, "sh-acp-perm-actions")[0]?.props?.children ?? [];
-    const options = flatten(actions);
-    const labels = options.map(textOf).join(" ");
-    assert.ok(/allowOnce/.test(labels), `the agent's allow option must be offered, got ${JSON.stringify(labels)}`);
-    assert.ok(/rejectOnce/.test(labels), "and so must its refusal");
-    assert.equal(options.filter((node) => node.type === "button").length, 2, "exactly the two the fake agent offered, not a menu of our own");
-
-    // The detail is the thing being approved. Without it the prompt is a "may I?"
-    // with no noun in it.
-    assert.ok(/run tests/.test(textOf(question[0])), "the question must say what the agent wants to do");
-    assert.ok(question[0].props["aria-label"] !== undefined, "and be labelled for a screen reader");
-
-    const allow = options.find((node) => node.type === "button" && textOf(node) === "allowOnce");
-    assert.ok(allow !== undefined, "the allow button must be reachable by its label");
-    await allow.props.onClick();
-
-    assert.equal((await listPending()).length, 0, "answering must leave the queue empty");
-    assert.equal((await (await asked).json()).ok, true, "and the blocked turn must finish");
-    const said = created.events
-      .filter((event) => event.type === "assistant/message")
-      .map((event) => (event.data.message?.content ?? []).map((block) => block.text ?? "").join(""))
-      .join("");
-    assert.ok(/decision: selected allow/.test(said), `the chosen option must reach the agent, which said ${JSON.stringify(said.slice(-40))}`);
-    console.log("permission: the question renders above the dock, and the answer reaches the agent");
-  }
-
-  const dock = render(Bridge, { sessionId: created.id, inputActions: null });
-  for (const effect of dock.effects) {
-    const cleanup = effect();
-    if (typeof cleanup === "function") cleanups.push(cleanup);
-  }
-
-  const input = hostElements(dock.tree, "sh-acp-dock-input");
-  assert.equal(input.length, 1, "a live chat must put an input in the dock");
-  // The fake `t` returns raw keys and does not interpolate, so the placeholder is
-  // only checked for being a real string. Who is answering is asserted on the
-  // chip instead — that one renders the actual agent name.
-  assert.ok(typeof input[0].props.placeholder === "string" && input[0].props.placeholder !== "", "with a placeholder");
-  const who = hostElements(dock.tree, "sh-acp-dock-who").map(textOf).join("");
-  // Compared against the conversation's own agent rather than a hard-coded name:
-  // which session this block picks up depends on what the machine is running, and
-  // a literal here turns that into a failure about the machine instead of about
-  // the dock. The chip's job is to name whoever is answering.
-  const preset = String(created.header.agentPreset ?? "");
-  assert.ok(
-    preset !== "" && who.toLowerCase().includes(preset.toLowerCase()),
-    `the dock must name the agent that answers: ${JSON.stringify(who)} for ${JSON.stringify(preset)}`,
-  );
-  assert.equal(typeof input[0].props.title, "string", "and a tooltip saying who holds the conversation");
-  assert.equal(input[0].props.disabled, false, "an idle conversation accepts typing");
-
-  const send = hostElements(dock.tree, "sh-acp-dock").length === 1 ? hostElements(dock.tree, "sh-btn") : [];
-  assert.ok(send.length >= 2, "there must be a send and an end button");
-  assert.equal(send[0].props.disabled, true, "send must be disabled while there is nothing to send");
-  for (const button of send) assert.equal(typeof button.props.title, "string", "every dock button needs a tooltip");
-
-  // And a conversation that is not open must render nothing at all.
-  const idle = render(Bridge, { sessionId: "no-such-session", inputActions: null });
-  assert.equal(hostElements(idle.tree, "sh-acp-dock").length, 0, "a session without a chat must render no dock");
-  console.log(`dock: input for ${created.id}, placeholder names the agent, send disabled while empty`);
-
-  // Close it, so the fake agent's process does not keep this test alive. `route`
-  // is this file's handle on the real Host route — there is no `callHost` here.
-  for (const key of openedChatKeys) {
-    await route.fetch(
-      new Request("http://127.0.0.1/api/session-hub", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ op: "chat", action: "stop", key }),
-      }),
-    );
-  }
-}
-
   console.log(`ways: the picker listed ${buttons.length} ways after ${asked} row(s)`);
 }
 
@@ -1451,62 +1555,174 @@ async function findDshRow() {
     for (const head of collapsed) head.props.onClick();
     tree = render(SidebarTab, { sessionId: "selftest", inputActions: null });
   }
-  return { tree, button: dshOpenButton(tree.tree) };
+  const button = dshOpenButton(tree.tree);
+  // The row that button belongs to, so the picker can be checked against *this*
+  // row rather than against whatever an earlier click left in the store.
+  const row = hostElements(tree.tree, "sh-row").find((candidate) => flatten(candidate).includes(button));
+  const title = row === undefined ? null : textOf(hostElements(row, "sh-row-title")[0] ?? row);
+  return { tree, button, title };
 }
 
-// DSH declares its own ACP server too, so its rows now ask which way like every
-// other agent — and the two ways are exactly the two things that exist: drive it
-// over ACP, or hand it to a DSH window (which only a *local* one can do).
-const pickDshWay = async () => {
+/**
+ * Open a row the way a person does.
+ *
+ * Press its open control, and when the row asks which way — it does whenever
+ * more than one exists, and a cmux session has a focus way beside the terminal
+ * one — pick the terminal way. The picker reads whatever the click left in the
+ * store, so what is clicked here is always this row's own list.
+ */
+async function openViaTerminal(button, title = null) {
+  button.props.onClick({ currentTarget: { getBoundingClientRect: () => ({ left: 240, bottom: 320, width: 22 }) } });
+  await new Promise((resolve) => setTimeout(resolve, 80));
   const WayDialog = registered.get("shell.overlay#session-hub-ways");
-  const row = await findDshRow();
-  assert.ok(row.button !== undefined, "a DSH row must offer an open control");
-  row.button.props.onClick({ currentTarget: { getBoundingClientRect: () => ({ left: 240, bottom: 320, width: 22 }) } });
-  const view = render(WayDialog, {});
-  for (const effect of view.effects) {
+  const picker = render(WayDialog, {});
+  for (const effect of picker.effects) {
     const cleanup = effect();
     if (typeof cleanup === "function") cleanups.push(cleanup);
   }
-  const ways = hostElements(view.tree, "sh-way");
-  const ids = ways.map((node) => textOf(node).replace(/^.*?(chat|terminal|app)$/, "$1"));
-  const terminal = ways.find((node) => textOf(node).includes("terminal"));
-  return { ids, terminal };
-};
-
-const localWays = await pickDshWay();
-assert.deepEqual(localWays.ids.slice().sort(), ["chat", "terminal"], `a DSH row offers both ways, got ${JSON.stringify(localWays.ids)}`);
-assert.ok(localWays.terminal !== undefined, "and the window way is one of them");
-const opensBeforeLocal = openCalls.length;
-localWays.terminal.props.onClick();
-await new Promise((resolve) => setTimeout(resolve, 250));
-assert.equal(
-  openCalls.length,
-  opensBeforeLocal,
-  "on this machine the DSH shortcut is taken locally, so the Host is never asked",
-);
-
-// Now answer as a remote environment, and let the bar's effect pick it up.
-answerAsRemote = true;
-let remoteTree = render(SidebarTab, { sessionId: "selftest", inputActions: null });
-for (const effect of remoteTree.effects) {
-  const cleanup = effect();
-  if (typeof cleanup === "function") cleanups.push(cleanup);
+  const terminal = hostElements(picker.tree, "sh-way").find((node) => textOf(node).includes("terminal"));
+  // One way means the click went straight through: no picker was opened, and the
+  // store still holds whatever an earlier click left in it.
+  if (terminal === undefined) return;
+  // So the picker that is on screen must be *this* row's. Its header is
+  // "agent · title"; clicking a stale card's way would open a second window for a
+  // session nobody asked about.
+  const header = hostElements(picker.tree, "sh-sub")[0];
+  if (title !== null && header !== undefined && !textOf(header).includes(title)) return;
+  terminal.props.onClick();
+  await new Promise((resolve) => setTimeout(resolve, 80));
 }
-await new Promise((resolve) => setTimeout(resolve, 250));
-remoteTree = render(SidebarTab, { sessionId: "selftest", inputActions: null });
-assert.ok(remoteTree.tree !== null, "the sidebar must still render on a remote environment");
 
-const remoteWays = await pickDshWay();
-assert.ok(remoteWays.terminal !== undefined, "the DSH row must still offer an open control on a remote environment");
-remoteWays.terminal.props.onClick();
-await new Promise((resolve) => setTimeout(resolve, 250));
-assert.equal(
-  openCalls.length,
-  opensBeforeLocal + 1,
-  `a remote environment must NOT take the local DSH shortcut — it must ask the Host, which knows the machine: ${JSON.stringify(openCalls.at(-1) ?? null)}`,
-);
-answerAsRemote = false;
-console.log("remote: a DSH session is not opened in the local DSH; the Host is asked instead");
+// A DSH row has exactly one way here — hand it to the DSH window — so it must
+// not ask which way, and the click must be taken locally rather than sent to a
+// Host that would only refuse it.
+{
+  const row = await findDshRow();
+  assert.ok(row.button !== undefined, "a DSH row must offer an open control");
+  assert.ok(
+    String(row.button.props.title).includes("openInDsh"),
+    `a local DSH row's only way is the DSH window: ${row.button.props.title}`,
+  );
+
+  const opensBeforeLocal = openCalls.length;
+  row.button.props.onClick({ currentTarget: { getBoundingClientRect: () => ({ left: 240, bottom: 320, width: 22 }) } });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(
+    openCalls.length,
+    opensBeforeLocal,
+    "on this machine the DSH shortcut is taken locally, so the Host is never asked",
+  );
+
+  // Now the client is told it is pointed at another machine. The same click must
+  // go to the Host instead: there is no local DSH window holding a session that
+  // lives over there.
+  answerAsRemote = true;
+  let remoteTree = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+  for (const effect of remoteTree.effects) {
+    const cleanup = effect();
+    if (typeof cleanup === "function") cleanups.push(cleanup);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  remoteTree = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+  assert.ok(remoteTree.tree !== null, "the sidebar must still render on a remote environment");
+
+  const remoteRow = await findDshRow();
+  assert.ok(remoteRow.button !== undefined, "the DSH row must still offer an open control on a remote environment");
+  remoteRow.button.props.onClick({
+    currentTarget: { getBoundingClientRect: () => ({ left: 240, bottom: 320, width: 22 }) },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(
+    openCalls.length,
+    opensBeforeLocal + 1,
+    `a remote environment must NOT take the local DSH shortcut — it must ask the Host, which knows the machine: ${JSON.stringify(openCalls.at(-1) ?? null)}`,
+  );
+  answerAsRemote = false;
+  console.log("remote: a DSH session is not opened in the local DSH; the Host is asked instead");
+}
+
+/* ---- a row nothing can open ------------------------------------------ */
+// And the case the screenshot was: every way is gone, because the machine that
+// owns the session has no interpreter to run its server either. "No button" is
+// only an answer if the row *says* why — otherwise a session that cannot be
+// opened looks exactly like a session that broke.
+{
+  answerListAsBlocked = true;
+  // Polled rather than sampled once: the real store holds hundreds of sessions,
+  // and a list that was already in flight can land *after* this stub and put real
+  // rows on screen. The row is matched by its title, so a clobbering list is a
+  // reason to ask again, not a wrong assertion.
+  let view = null;
+  let row = null;
+  for (let attempt = 0; attempt < 20 && row === null; attempt += 1) {
+    view = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+    for (const effect of view.effects) {
+      const cleanup = effect();
+      if (typeof cleanup === "function") cleanups.push(cleanup);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    view = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+    row = hostElements(view.tree, "sh-row").find((node) => textOf(node).includes("belongs to that machine")) ?? null;
+  }
+
+  assert.ok(row !== undefined, "the blocked session must still be listed — it is a record, not an error");
+  // The open control says why, from the fact the Host sent: the application that
+  // owns the session on the other machine.
+  const button = hostElements(row, "sh-icon-btn").find((node) => String(node.props.title ?? "").includes("blocked"));
+  assert.ok(
+    button !== undefined,
+    `the open control must carry the reason: ${hostElements(row, "sh-icon-btn").map((node) => node.props.title).join(" | ")}`,
+  );
+  assert.ok(String(button.props.title).includes("blockedOwned"), "naming whose session it is");
+
+  // And the click explains rather than asking the Host for an answer the panel
+  // already has — a round trip whose answer is "no" is the dead end this replaces.
+  const before = openCalls.length;
+  button.props.onClick({ currentTarget: { getBoundingClientRect: () => ({ left: 240, bottom: 320, width: 22 }) } });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(openCalls.length, before, "a row with no way must not ask the Host to open it");
+
+  // The picker is not offered either. Rendering it now shows whatever the earlier
+  // click left in the store, so the assertion is about *this* row not being in it.
+  const WayDialog = registered.get("shell.overlay#session-hub-ways");
+  const picker = render(WayDialog, {});
+  assert.ok(
+    !textOf(picker.tree).includes("belongs to that machine"),
+    "a row with no way must not open the picker",
+  );
+  answerListAsBlocked = false;
+  console.log("client: a row with no way left says why, and asks nobody");
+}
+
+/* ---- the copy itself -------------------------------------------------- */
+// The harness's `t` returns keys, so the words can only be checked here: both
+// dictionaries must carry the same keys with the same placeholders. A `{label}`
+// on one side and `{name}` on the other is a translation that renders a literal
+// brace to somebody.
+{
+  const dictionaries = registeredLocales.get("session-hub");
+  assert.ok(dictionaries !== undefined, "the bundle must register its dictionaries");
+  const placeholders = (text) => [...String(text).matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort();
+  const missingInZh = Object.keys(dictionaries.en).filter((key) => !(key in dictionaries.zh));
+  const missingInEn = Object.keys(dictionaries.zh).filter((key) => !(key in dictionaries.en));
+  assert.deepEqual(missingInZh, [], "every English key must have a Chinese one");
+  assert.deepEqual(missingInEn, [], "and the other way round");
+  const mismatched = Object.keys(dictionaries.en).filter(
+    (key) => JSON.stringify(placeholders(dictionaries.en[key])) !== JSON.stringify(placeholders(dictionaries.zh[key])),
+  );
+  assert.deepEqual(mismatched, [], "the two dictionaries must agree on every placeholder");
+  assert.ok(dictionaries.zh.blockedOwned.includes("{agent}"), "the agent's name is a placeholder, filled by the row that has it");
+  for (const gone of ["blockedChat", "chatHeld", "wayChat", "waysChatNote", "chatOpened", "acpSend", "acpStop", "permissionTitle"]) {
+    assert.ok(!(gone in dictionaries.zh), `the ACP copy must be gone from the dictionaries: ${gone}`);
+    assert.ok(!(gone in dictionaries.en), `and from the English one: ${gone}`);
+  }
+  assert.equal(
+    Object.keys(dictionaries.zh).length,
+    Object.keys(dictionaries.en).length,
+    "one dictionary per language, the same size",
+  );
+  console.log(`client: ${Object.keys(dictionaries.zh).length} keys, same placeholders in both languages`);
+}
 
 /* ------------------------------------------------------------------ *
  * A machine being dialled is not a machine that failed
@@ -1556,9 +1772,7 @@ assert.ok(
   /Could not resolve hostname/.test(textOf(hostElements(answered.tree, "sh-env-warn-detail")[0])),
   "with ssh's own words, not a paraphrase",
 );
-envActive = null;
-answerAsRemote = false;
-console.log("environment: dialling is not failure, and failure is not dialling");
+
 
 /* ------------------------------------------------------------------ *
  * The command a Host hands back for this window's terminal
@@ -1575,11 +1789,20 @@ console.log("environment: dialling is not failure, and failure is not dialling")
  * test that skipped the poll would pass while the real thing did nothing.
  */
 answerOpenAsCommand = `ssh -t 'pro14uu' 'exec "$SHELL" -lic "exec claude --resume abc"'`;
-// Through the picker, the way a person gets there: the row's open control asks
-// which way, and the tab is the answer for a Host that hands the command back.
-const terminalWay = await pickDshWay();
-assert.ok(terminalWay.terminal !== undefined, "the DSH row must still offer an open control");
-terminalWay.terminal.props.onClick();
+// On another machine even a DSH session is the Host's to open — there is no DSH
+// window here holding it — so the environment is answered as remote and the click
+// goes to the Host, which answers with a command for this window's terminal.
+answerAsRemote = true;
+let commandTree = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+for (const effect of commandTree.effects) {
+  const cleanup = effect();
+  if (typeof cleanup === "function") cleanups.push(cleanup);
+}
+await new Promise((resolve) => setTimeout(resolve, 250));
+commandTree = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+const commandRow = await findDshRow();
+assert.ok(commandRow.button !== undefined, "the DSH row must still offer an open control");
+await openViaTerminal(commandRow.button, commandRow.title);
 await new Promise((resolve) => setTimeout(resolve, 400));
 
 assert.equal(terminalCalls.opened.length, 1, "a terminal tab must be asked for exactly once");
@@ -1587,6 +1810,7 @@ assert.equal(terminalCalls.opened[0].kind, "terminal", "and it must be the built
 assert.equal(terminalCalls.written.length, 1, "the command must be typed, not just copied");
 assert.equal(terminalCalls.written[0], `${answerOpenAsCommand}\n`, "with a newline, so the shell runs it");
 answerOpenAsCommand = null;
+answerAsRemote = false;
 console.log("terminal: a command handed back for this window is typed into its terminal tab");
 
 /* ------------------------------------------------------------------ *
@@ -1612,8 +1836,9 @@ for (const effect of refusalTree.effects) {
 }
 await new Promise((resolve) => setTimeout(resolve, 250));
 
-const refusedWay = await pickDshWay();
-refusedWay.terminal.props.onClick();
+const refusedRow = await findDshRow();
+assert.ok(refusedRow.button !== undefined, "the DSH row must offer an open control");
+await openViaTerminal(refusedRow.button, refusedRow.title);
 await new Promise((resolve) => setTimeout(resolve, 250));
 
 let refused = render(Fallback, {});
@@ -1645,8 +1870,9 @@ assert.equal(render(Fallback, {}).tree, null, "a fallback that worked must close
 
 // And the other answer asks the Host for a native window, which is a *different*
 // request: `native: true` is what skips cmux rather than retrying it.
-const refusedAgain = await pickDshWay();
-refusedAgain.terminal.props.onClick();
+const refusedAgainRow = await findDshRow();
+assert.ok(refusedAgainRow.button !== undefined, "the DSH row must still be there to try again");
+await openViaTerminal(refusedAgainRow.button, refusedAgainRow.title);
 await new Promise((resolve) => setTimeout(resolve, 250));
 refused = render(Fallback, {});
 const nativeChoice = flatten(refused.tree).find((node) => node.type === "button" && textOf(node) === "useNative");
@@ -1721,7 +1947,74 @@ assert.ok(
   flatten(adding.tree).some((node) => node.type === "input" && node.props?.placeholder === "hostsAlias"),
   "opening the add form must ask for an ssh alias",
 );
+// The form asks for what a machine actually needs: where its home is, and where
+// its own DSH keeps its store.
+const placeholders = flatten(adding.tree)
+  .filter((node) => node.type === "input")
+  .map((node) => node.props?.placeholder);
+for (const key of ["hostsLabel", "hostsHome", "hostsDshHome"]) {
+  assert.ok(placeholders.includes(key), `the add form must ask for ${key}: ${JSON.stringify(placeholders)}`);
+}
 console.log(`hosts: ${hostRows.length} machines listed, ${declared.length} from ~/.ssh/config`);
+
+// The half that reaches further than the banner: *reads* are refused during that
+// same window (this machine's store must never be shown under another machine's
+// name), and the refusal used to reach the screen as a red
+// 「失败：resolving fake…」 underneath a banner still saying 「正在连接 fake…」 —
+// two messages for one state, and one of them wrong. The reader waits out the
+// probe instead and asks again; what is asserted here is the words that must
+// never appear, and the retry that must.
+//
+// Last on purpose: it answers `list` itself, so any section after it would be
+// reading this fixture rather than the real store.
+envActive = { reachable: false, error: "resolving fake…", checking: true };
+answerAsRemote = true;
+answerListAsConnecting = "refused";
+const listCallsBefore = listCalls;
+let racing = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+for (const effect of racing.effects) {
+  const cleanup = effect();
+  if (typeof cleanup === "function") cleanups.push(cleanup);
+}
+// Mid-wait: the refusal has landed and the retry has not gone out yet.
+await new Promise((resolve) => setTimeout(resolve, 300));
+racing = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+const racingBodies = hostElements(racing.tree, "sh-empty").map((node) => textOf(node));
+assert.ok(
+  !racingBodies.some((text) => /^failed/.test(text) || /resolving fake/.test(text)),
+  `a read refused while the machine is dialled must not be shown as a failure: ${JSON.stringify(racingBodies)}`,
+);
+
+// ssh answers while the reader is waiting. It asks again on its own.
+envActive = { reachable: true, error: null, checking: false };
+answerListAsConnecting = "answered";
+await new Promise((resolve) => setTimeout(resolve, 1200));
+// Polled rather than sampled: the retry lands when the retry lands, and a test
+// that sampled once would be asserting the machine's speed.
+let settled = null;
+for (let attempt = 0; attempt < 40 && settled === null; attempt += 1) {
+  const tree = render(SidebarTab, { sessionId: "selftest", inputActions: null });
+  if (/came back after the wait/.test(textOf(tree.tree))) settled = tree;
+  else await new Promise((resolve) => setTimeout(resolve, 100));
+}
+assert.ok(
+  settled !== null,
+  `the read that waited must come back with the answer, not with a failure: ${JSON.stringify(listModes)}`,
+);
+assert.equal(
+  listCalls - listCallsBefore,
+  2,
+  "and it must have asked exactly twice: the read that raced, and the retry",
+);
+const settledBodies = hostElements(settled.tree, "sh-empty").map((node) => textOf(node));
+assert.ok(
+  !settledBodies.some((text) => /^failed/.test(text)),
+  `with no failure anywhere in the panel: ${JSON.stringify(settledBodies)}`,
+);
+answerListAsConnecting = null;
+envActive = null;
+answerAsRemote = false;
+console.log("environment: dialling is not failure, failure is not dialling, and a read that raced the switch waits");
 
 for (const cleanup of cleanups) cleanup();
 globalThis.fetch = realFetch;

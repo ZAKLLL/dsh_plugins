@@ -23,7 +23,7 @@
  */
 
 import { execFile, spawn } from "node:child_process";
-import { chatOps, openWaysFor, stopAllChats } from "./ops/chat.js";
+import { openWaysFor } from "./ways.js";
 import { environmentOps } from "./ops/environment.js";
 import { opRegistry } from "./ops/op.js";
 import dshSource from "./sources/dsh.js";
@@ -35,6 +35,7 @@ import opencodeSource from "./sources/opencode.js";
 import {
   decodeZstdFrames,
   dshHome,
+  handoffPrompt,
   home,
   localHome,
   oneLine,
@@ -48,7 +49,14 @@ import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { createRemoteHost, localHost, parseProcesses } from "./host.js";
+import {
+  ANCESTRY_COMMAND,
+  createRemoteHost,
+  localHost,
+  owningApplication,
+  parseAncestry,
+  parseProcesses,
+} from "./host.js";
 import { shq } from "./ssh.js";
 import { startMenubar } from "./menubar.js";
 import { localStore } from "./store.js";
@@ -167,6 +175,9 @@ function clearEnvironmentCaches() {
   processCache.at = 0;
   cmuxCache.at = 0;
   cmuxWorkspaceCache.at = 0;
+  ancestryCache.hostId = null;
+  ancestryCache.value = null;
+  ancestryCache.at = 0;
   lastCards = [];
 }
 
@@ -428,6 +439,83 @@ async function scanAgentProcesses() {
 }
 
 /**
+ * The process family tree of the active machine, cached.
+ *
+ * A family tree changes on the scale of "a window was opened", not on the scale
+ * of the two-second poll that asks about it, so it is read once and reused. It is
+ * only ever read to answer where a *local* window is — see `jumpOf`.
+ */
+const ANCESTRY_TTL_MS = 60_000;
+const ancestryCache = { hostId: null, at: 0, value: null };
+
+async function ancestryOf() {
+  const now = Date.now();
+  const machine = host();
+  if (ancestryCache.hostId === machine.id && ancestryCache.value !== null && now - ancestryCache.at < ANCESTRY_TTL_MS) {
+    return ancestryCache.value;
+  }
+
+  let value = new Map();
+  try {
+    const { stdout } = await machine.exec(ANCESTRY_COMMAND, { timeoutMs: 8000, maxBuffer: 8 * 1024 * 1024 });
+    value = parseAncestry(stdout.toString("utf8"));
+  } catch {
+    /* No table is a legal answer: nothing to jump to. */
+  }
+  ancestryCache.hostId = machine.id;
+  ancestryCache.value = value;
+  ancestryCache.at = now;
+  return value;
+}
+
+/**
+ * Where this session's window is, or null.
+ *
+ * Two answers, in order of precision, and both only ever *name* a place: going
+ * there is `focusSession`, because a jump asked for by a click must not be a
+ * guess made by a poll.
+ *
+ *   cmux. Its own session records carry the workspace it launched an agent in,
+ *     which is the exact window. A record is matched by pid as well as by
+ *     `<agent>:<sessionId>`, so an agent started by hand in a cmux tab is found
+ *     too when the process table was what noticed it.
+ *
+ *   The application bundle that owns the process. This is the only answer for
+ *     an agent running inside some app rather than a terminal — the Codex CLI in
+ *     ChatGPT.app, an agent embedded in an IDE — and it is a *local* question by
+ *     nature: an application bundle is a window on this machine, while a remote
+ *     pid belongs to the other machine's table and must never be matched against
+ *     this machine's cmux records.
+ *
+ * @param {object} card
+ * @returns {Promise<{kind: "cmux"|"app", label: string, workspaceId?: string, surfaceId?: string|null, path?: string}|null>}
+ */
+async function jumpOf(card) {
+  if (card?.running !== true) return null;
+
+  const local = host().kind === "local";
+  for (const row of (await readCmuxSessions(false)).values()) {
+    const sameSession = row.agent === card.agent && row.session_id === card.sessionId;
+    const sameProcess = local && Number.isInteger(card.process?.pid) && row.pid === card.process.pid;
+    if (!sameSession && !sameProcess) continue;
+    if (typeof row.workspace_id !== "string" || row.workspace_id === "") continue;
+    return {
+      kind: "cmux",
+      label: oneLine(card.project ?? card.agentLabel ?? "cmux", 24),
+      workspaceId: row.workspace_id,
+      surfaceId: typeof row.surface_id === "string" ? row.surface_id : null,
+    };
+  }
+
+  // A remote pid's ancestors live on that machine and are not a window here.
+  if (!local) return null;
+  const pid = card.process?.pid ?? card.live?.pid ?? null;
+  if (!Number.isInteger(pid)) return null;
+  const owner = owningApplication(await ancestryOf(), pid);
+  return owner === null ? null : { kind: "app", label: owner.name, path: owner.path };
+}
+
+/**
  * Attach each live process to the session it belongs to.
  *
  * An exact `--resume <id>` match wins. A fresh run names nothing, so it is
@@ -627,6 +715,11 @@ async function refreshLive(ctx, cards, force = false) {
   const [cmuxRecords, processes] = await Promise.all([readCmuxSessions(force), scanAgentProcesses()]);
   await linkProcesses(cards, processes);
   for (const card of cards) decorate(card, cmuxRecords, ctx);
+  // Where each live session's window is. Asked here rather than at the moment of
+  // a click so a surface can *label* the jump — a button that says where it goes
+  // is a promise, and one that finds out afterwards is a lottery. Both reads
+  // behind it are cached, so this is a map lookup for all but the first poll.
+  for (const card of cards) card.jump = await jumpOf(card);
   return cards;
 }
 
@@ -1023,13 +1116,32 @@ async function inventory(force, ctx) {
 
   // How this row can be opened, derived from the adapter's declarations. The
   // client renders the menu from this rather than deciding anything itself.
-  for (const card of cards) {
-    card.ways = openWaysFor(adapterOf(card.agent), card);
-  }
-
+  // After the live refresh, not before: whether a session can also be *jumped
+  // to* is a fact about where it runs, and the focus way is therefore part of
+  // the live state rather than of the adapter.
   cards.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
   linkFamilies(cards);
   await refreshLive(ctx, cards, force);
+
+  const remote = activeRemote() !== null;
+  for (const card of cards) {
+    const adapter = adapterOf(card.agent);
+    card.ways = openWaysFor(adapter, card, {
+      canFocus: card.jump !== null && card.jump !== undefined,
+      remote,
+    });
+    // A row can still end up with nothing to offer — an application-owned session
+    // on another machine is exactly that. The facts behind it travel with the row
+    // so a surface can say *why* before the click, in its own words: a disabled
+    // button with no sentence is indistinguishable from a broken one.
+    card.blocked =
+      card.ways.length > 0
+        ? null
+        : {
+            clientOwned: adapter?.clientOwned === true,
+            remote,
+          };
+  }
 
   lastCards = cards;
   const runningCount = cards.reduce((total, card) => total + (card.running ? 1 : 0), 0);
@@ -1139,6 +1251,9 @@ async function materialize(value, destDir, currentSessionId) {
 /** How many turns one preview may carry; the oldest are dropped beyond it. */
 const MAX_PREVIEW_MESSAGES = 600;
 
+/** What the adapters' `## … · <stamp>` parts look like, for telling them apart. */
+const STAMP_ONLY = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
+
 /**
  * Split a normalized transcript body back into its turns.
  *
@@ -1146,10 +1261,16 @@ const MAX_PREVIEW_MESSAGES = 600;
  * with exactly `## User` or `## Assistant` on its own line — so this needs no
  * per-agent code. Only those exact words count: people write markdown in their
  * prompts, and a heading like `## 场景路由` is part of a message, not a boundary.
+ *
+ * `## App context` is the third kind, and it exists because Codex hands a
+ * widget's state to the model as a tool call rather than as a message: without
+ * it those lines would be absorbed into the turn before them and read as
+ * something the agent said.
  */
 function messagesFrom(body) {
   const messages = [];
   let role = null;
+  let source = null;
   let at = null;
   let collapsed = null;
   let lines = [];
@@ -1159,19 +1280,34 @@ function messagesFrom(body) {
     // An empty turn is noise — a `## User` with nothing under it is not a turn.
     // An empty **compaction** is not noise: the seam itself is the information,
     // and dropping it would hide that the context was replaced.
-    if (text !== "" || role === "compacted") messages.push({ role, text, at, collapsed });
+    if (text !== "" || role === "compacted") messages.push({ role, source, text, at, collapsed });
     lines = [];
   };
   for (const line of String(body ?? "").split("\n")) {
+    const trimmed = line.trim();
     // The adapters write `## User · 2026-10-02 15:04`, and a compaction reads
     // `## Compacted · 2026-10-02 15:04 · 12491 tokens`. Both stamps are optional
     // so a dialect that records neither still parses.
-    const heading = /^## (User|Assistant|Compacted)(?: · ([^·]+?))?(?: · (\d+) tokens)?$/.exec(line.trim());
+    const heading = /^## (User|Assistant|Compacted)(?: · ([^·]+?))?(?: · (\d+) tokens)?$/.exec(trimmed);
     if (heading !== null) {
       flush();
       role = heading[1] === "User" ? "user" : heading[1] === "Assistant" ? "assistant" : "compacted";
+      source = null;
       at = heading[2] ?? null;
       collapsed = heading[3] === undefined ? null : Number(heading[3]);
+      continue;
+    }
+    // `## App context · <source> · <stamp>`, with either trailing part optional:
+    // a lone part is a source unless it reads like a timestamp.
+    const context = /^## App context(?: · ([^·]+?))?(?: · ([^·]+?))?$/.exec(trimmed);
+    if (context !== null) {
+      flush();
+      const [first, second] = [context[1] ?? null, context[2] ?? null];
+      const loneStamp = second === null && first !== null && STAMP_ONLY.test(first);
+      role = "context";
+      source = second !== null || (first !== null && !loneStamp) ? first : null;
+      at = second ?? (loneStamp ? first : null);
+      collapsed = null;
       continue;
     }
     if (role !== null) lines.push(line);
@@ -1719,6 +1855,76 @@ async function withCmux(cli, run) {
 }
 
 /**
+ * Go to the window this session already has.
+ *
+ * Not a transport and not a resume: nothing is started here. `jumpOf` said
+ * *where*, this says *go*, and the two are separate on purpose — a poll may
+ * discover a destination, but only a click acts on one.
+ *
+ * A destination that cannot be reached is reported as `focus-unavailable` with
+ * the reason, because the alternative — a click that quietly does nothing — is
+ * exactly what a "quick" jump must not be.
+ */
+async function focusSession(card) {
+  const jump = card.jump ?? (await jumpOf(card));
+  if (jump === null) {
+    return {
+      kind: "focus-unavailable",
+      sessionId: card.sessionId,
+      terminal: null,
+      reason:
+        card.running === true
+          ? "它正在跑，但不在 cmux 里、也不属于任何 app 的窗口（可能是个没有终端的后台进程）"
+          : "这条会话没有在跑，没有窗口可以跳",
+    };
+  }
+
+  if (jump.kind === "cmux") {
+    const cli = resolveCmuxCli();
+    if (cli !== null) {
+      try {
+        await withCmux(cli, () => cmuxExec(cli, ["select-workspace", "--workspace", jump.workspaceId]));
+        return {
+          kind: "focus",
+          sessionId: card.sessionId,
+          terminal: "cmux",
+          via: "cmux",
+          label: jump.label,
+          workspaceId: jump.workspaceId,
+          surfaceId: jump.surfaceId ?? null,
+        };
+      } catch (error) {
+        return { kind: "focus-unavailable", sessionId: card.sessionId, terminal: null, reason: execFailure(error) };
+      }
+    }
+    return {
+      kind: "focus-unavailable",
+      sessionId: card.sessionId,
+      terminal: null,
+      reason: "它在 cmux 的一个工作区里，但这台机器上找不到 cmux 命令",
+    };
+  }
+
+  if (jump.kind === "app") {
+    // By name first because that is what the system's own launcher resolves, and
+    // by path after it: a bundle outside /Applications is found by name only when
+    // it has been launched before, and the path is exact.
+    try {
+      await execFileAsync("open", ["-a", jump.label], { timeout: 10000, maxBuffer: 1024 * 1024 });
+    } catch {
+      try {
+        await execFileAsync("open", [jump.path], { timeout: 10000, maxBuffer: 1024 * 1024 });
+      } catch (error) {
+        return { kind: "focus-unavailable", sessionId: card.sessionId, terminal: null, reason: execFailure(error) };
+      }
+    }
+    return { kind: "focus", sessionId: card.sessionId, terminal: null, via: "app", label: jump.label, app: jump.path };
+  }
+
+  return { kind: "focus-unavailable", sessionId: card.sessionId, terminal: null, reason: "没有可跳到的窗口" };
+}
+
+/**
  * cmux's workspace list, cached for the same beat as its session records.
  *
  * Matching is done on the *title* because that is the field this plugin
@@ -1952,6 +2158,13 @@ async function openOriginal(value, options = {}) {
   const { card } = value;
   const adapter = adapterOf(card.agent);
 
+  // `focus` is not a transport: it is going to the window that already has this
+  // session, so it starts nothing and resumes nothing. Handled before the remote
+  // branch because the window is on *this* machine even when the agent is not —
+  // and it is the answer for a session whose agent refuses a second client, which
+  // is every agent that holds a lock on its own store while it runs.
+  if (options.via === "focus") return await focusSession(card);
+
   const remote = activeRemote();
   if (remote !== null) return await openOnRemote(card, adapter, remote, options);
 
@@ -1965,7 +2178,16 @@ async function openOriginal(value, options = {}) {
   const via = typeof options.via === "string" ? options.via : null;
   const plan = via === null ? wholePlan : wholePlan.filter((step) => step.kind === via);
   if (via !== null && plan.length === 0) {
-    return { ok: false, error: `cannot open this session via ${via}`, ways: openWaysFor(adapter, card) };
+    return {
+      ok: false,
+      error: `cannot open this session via ${via}`,
+      ways: openWaysFor(adapter, card, {
+        canFocus: card.jump !== null && card.jump !== undefined,
+        // Reached only when there is no remote in play: the remote branch above
+        // has already returned.
+        remote: false,
+      }),
+    };
   }
 
   for (const step of plan) {
@@ -2053,6 +2275,26 @@ async function spawnSession(agent, cwd, { launch = false, native = false } = {})
  * last failure are kept beside the choice so the client can say *why* a machine
  * is not showing anything, instead of showing nothing.
  */
+/**
+ * Whether the *menu bar* could complete an open of this row by itself.
+ *
+ * The panel can do two things the menu bar cannot: hand a session to a DSH
+ * window (`clientOwned`), and type a remote command into its own terminal tab.
+ * So a row whose only transport needs either of those is not offered a button
+ * there: a control that cannot finish is worse than no control, because the
+ * person has to guess which of the two it is.
+ *
+ * @param {object} card
+ * @param {{cmux: boolean, remote: boolean}} machine
+ */
+function canOpenFromMenu(card, { cmux, remote }) {
+  if (adapterOf(card.agent)?.clientOwned === true) return false;
+  if (card.ways?.some((way) => way.id === "terminal") !== true) return false;
+  // Remotely there is no window here to put a command into unless cmux is the
+  // one doing it — and cmux opens the window itself, so that case works.
+  return remote ? cmux : true;
+}
+
 const environmentState = {
   /** Environments this plugin's own config declares, plus `local`. */
   base: [LOCAL_ENVIRONMENT],
@@ -2210,12 +2452,17 @@ function activeRemote() {
  */
 async function openOnRemote(card, adapter, environment, { launch = false, native = false, tab = false } = {}) {
   if (adapter?.clientOwned === true) {
+    // A session that belongs to an application runs where that application does,
+    // and there is no command that would resume it in a terminal — the panel
+    // knows this before the click and does not offer the way (see
+    // `openWaysFor`), so getting here means a surface asked anyway. The sentence
+    // still has to be worth reading.
     return {
       kind: "manual",
       sessionId: card.sessionId,
       command: null,
       remote: environment.id,
-      reason: `a DSH session on ${environment.label} belongs to that machine's own DSH`,
+      reason: `${card.agentLabel} 会话属于 ${environment.label} 上的 ${card.agentLabel} 自己，不能在这里用终端续接`,
     };
   }
 
@@ -2338,7 +2585,13 @@ async function activateEnvironment(id, { force = false, wait = true } = {}) {
     environmentState.probe = probe;
     setEnvironmentScope(homes);
     // One object for both halves: bytes and commands follow the same environment.
-    setHost(createRemoteHost({ id: environment.id, label: environment.label, alias: environment.alias }));
+    setHost(
+      createRemoteHost({
+        id: environment.id,
+        label: environment.label,
+        alias: environment.alias,
+      }),
+    );
     environmentState.error =
       probe.reachable && homes !== null ? null : probe.error ?? `cannot resolve $HOME on ${environment.alias}`;
     if (probe.reachable && homes !== null) {
@@ -2363,7 +2616,13 @@ async function activateEnvironment(id, { force = false, wait = true } = {}) {
     environmentState.error = `resolving ${environment.alias}…`;
   } else {
     setEnvironmentScope(homes);
-    setHost(createRemoteHost({ id: environment.id, label: environment.label, alias: environment.alias }));
+    setHost(
+      createRemoteHost({
+        id: environment.id,
+        label: environment.label,
+        alias: environment.alias,
+      }),
+    );
     environmentState.probe = null;
     environmentState.error = null;
   }
@@ -2401,9 +2660,9 @@ function describeEnvironment() {
   // A probe in flight is not a verdict. A switch lands at once and the answer
   // takes as long as ssh takes, so between "here" and "broken" there is a third
   // state — and without it the panel calls a machine unreachable while it is
-  // still being dialled. `error` stays set for the whole window on purpose: it is
-  // what keeps a store read from running against a machine that has not answered
-  // yet, which would show this machine's sessions under that machine's name.
+  // still being dialled. This flag is also what keeps a store read from running
+  // against a machine that has not answered yet (`environmentGuard`), which would
+  // show this machine's sessions under that machine's name.
   const progress = environmentState.progress;
   const checking =
     environment.kind !== "local" &&
@@ -2449,8 +2708,40 @@ function environmentCatalogue() {
  */
 function environmentGuard() {
   if (environmentState.activeId === LOCAL_ENVIRONMENT.id) return null;
-  if (environmentState.error === null) return null;
-  return { ok: false, error: environmentState.error, environment: describeEnvironment() };
+  // The fence is the *probe*, not the marker string. `error` is only set for the
+  // whole window when the catalogue could not say where that machine's homes are
+  // (`resolving pro14…`); a machine that publishes `home`/`dshHome` — which is
+  // every saved one — sailed through its own probe unguarded, and a read that
+  // raced the switch got this machine's store, or an empty one, under the other
+  // machine's name. That is the one thing this function exists to prevent.
+  const progress = environmentState.progress;
+  const connecting =
+    environmentState.activeId !== LOCAL_ENVIRONMENT.id &&
+    progress !== null &&
+    progress.id === environmentState.activeId &&
+    progress.finishedAt === null;
+  if (environmentState.error === null && !connecting) return null;
+  if (connecting) {
+    const environment = findEnvironment(environmentState.list, environmentState.activeId);
+    return {
+      ok: false,
+      // "Has not answered yet" and "answered badly" are not the same answer, and
+      // the difference has to travel with it: the panel draws the first as
+      // 「正在连接 pro14…」 and, without this, drew the second from the very same
+      // string — a red 「失败：resolving pro14…」 under a banner that was still
+      // connecting. Clients word the state from the code; the sentence stays the
+      // marker it is, so a client that shows it anyway still names the machine.
+      code: "connecting",
+      error: environmentState.error ?? `resolving ${environment?.alias ?? environmentState.activeId}…`,
+      environment: describeEnvironment(),
+    };
+  }
+  return {
+    ok: false,
+    code: "unreachable",
+    error: environmentState.error,
+    environment: describeEnvironment(),
+  };
 }
 
 /** Operations that read a session store, and so need a usable environment. */
@@ -2464,6 +2755,7 @@ const STORE_OPS = new Set([
   "continue",
   "open",
   "reference",
+  "handoff",
   "delete",
   "delete-many",
   "kill",
@@ -2545,7 +2837,7 @@ function hubState() {
  * and each handler is checked against the same contract the adapters use. The
  * rest of the chain below is what has not moved yet.
  */
-const REGISTRY = opRegistry([...environmentOps, ...chatOps]);
+const REGISTRY = opRegistry([...environmentOps]);
 
 /**
  * What an op module is allowed to reach for.
@@ -2584,7 +2876,7 @@ const HOST_SERVICES = {
   writeEnvironmentState,
 };
 
-const OPS = ["list", "status", "preview", "pin", "transcript", "messages", "models", "vscode", "continue", "reference", "open", "spawn", "delete", "delete-many", "kill"];
+const OPS = ["list", "status", "preview", "pin", "transcript", "messages", "models", "vscode", "continue", "reference", "handoff", "open", "spawn", "delete", "delete-many", "kill"];
 
 async function dispatch(payload, ctx) {
   const op = typeof payload?.op === "string" ? payload.op : "list";
@@ -2856,6 +3148,11 @@ async function dispatch(payload, ctx) {
     await refreshLive(ctx, lastCards);
 
     const running = lastCards.filter((card) => card.running === true);
+    // The two machine facts a surface needs to label an open honestly: whether
+    // cmux is here to be the window, and whether the session is on this machine
+    // at all. Both are about the *machine*, not the row, so they are answered
+    // once and go out with the answer.
+    const machine = { cmux: resolveCmuxCli() !== null, remote: activeRemote() !== null };
 
     const previews = await mapLimit(running.slice(0, MAX_PREVIEWS), 4, async (card) => {
       const hook = hooks.get(`${card.agent}:${card.sessionId}`);
@@ -2889,9 +3186,13 @@ async function dispatch(payload, ctx) {
         // inside this one, and a cmux-latched session may have no live row.
         cpuPercent: card.process?.cpuPercent ?? null,
         rssKb: card.process?.rssKb ?? null,
-        // Whether this row can be answered at all: an agent with no ACP server
-        // cannot be replied to, and a surface that offered it would be lying.
-        canChat: card.ways?.some((way) => way.id === "chat") === true,
+        // Where a jump would go, named here so the surface offering it can say
+        // where it goes: "跳到 ChatGPT" is a promise, "跳转" is a shrug.
+        jump: card.jump ?? null,
+        // Whether a surface with no terminal of its own can open this row.
+        canOpen: canOpenFromMenu(card, machine),
+        // And, when a row has no way left at all, the facts that say why.
+        blocked: card.blocked ?? null,
         tokens: reading?.tokens ?? null,
         model: reading?.model ?? null,
         models: reading?.models ?? null,
@@ -2906,6 +3207,7 @@ async function dispatch(payload, ctx) {
       shown: previews.filter(Boolean).length,
       sessions: previews.filter(Boolean),
       hookPath: hooksPath(),
+      ...machine,
     };
   }
 
@@ -3039,6 +3341,44 @@ async function dispatch(payload, ctx) {
       return { ok: true, kind: "none", text: null, label: artifact.label, path, reason: "path is not representable as a reference" };
     }
     return { ok: true, kind: "file", text, label: basename(path), path };
+  }
+
+  /**
+   * Hand this session over to the agent on screen by citing its **original
+   * store artifact**, not a dumped copy of it.
+   *
+   * This is the drag payload: the point of dragging a row is that the agent can
+   * go and read the session where that agent actually wrote it — `<claude>`'s
+   * `translation.jsonl`, a codex rollout, DSH's own frame directory. A dumped
+   * markdown export would be a second-hand copy with none of the dialect around
+   * it, and materialising one on every drag is the extra step this avoids.
+   *
+   * Nothing here writes to the store: the path is cited in place.
+   */
+  if (op === "handoff") {
+    if (lastCards.length === 0) await inventory(false, ctx);
+    const key = typeof payload?.key === "string" ? payload.key : "";
+    const card = lastCards.find((entry) => entry.key === key);
+    if (card === undefined) return { ok: false, error: "unknown session key" };
+
+    const source = adapterOf(card.agent);
+    if (source === null) return { ok: false, error: `unknown agent: ${card.agent}` };
+    const artifact = source.sessionFile(card);
+    const path = typeof artifact?.path === "string" && artifact.path !== "" ? artifact.path : null;
+    if (path === null) return { ok: true, kind: "none", path: null, text: null, prompt: null, reason: "no store artifact" };
+
+    const text = fileMention(path);
+    if (text === null) {
+      return { ok: true, kind: "none", path, text: null, prompt: null, reason: "path is not representable as a reference" };
+    }
+    return {
+      ok: true,
+      kind: artifact.kind === "directory" ? "directory" : "file",
+      path,
+      text,
+      prompt: handoffPrompt(card, text, path),
+      label: artifact.label ?? basename(path),
+    };
   }
 
   /**
@@ -3187,11 +3527,6 @@ export function apply(ctx, config) {
     };
   }, "session-hub: /api route");
 
-  // A reload replaces `ops/chat.js`, and its map of live conversations goes with
-  // it — so the agent processes the old generation started are stopped here.
-  // Otherwise every save leaks one agent per open conversation.
-  ctx.effect(() => () => stopAllChats(), "session-hub: live conversations");
-
   // The menu bar reads the same `preview` op the browser does, so the two can
   // never disagree about what is running, and a machine chosen from it goes
   // through the same `environment` op — persisted and probed identically.
@@ -3225,4 +3560,10 @@ export const __test = {
       cwd,
     }).command,
   parseProcesses,
+  /**
+   * The transcript-to-turns split, which the reader and the reference in a draft
+   * both depend on. Exported so its heading rules can be stated once, against
+   * text rather than against whichever session happens to be on the machine.
+   */
+  messagesFrom,
 };

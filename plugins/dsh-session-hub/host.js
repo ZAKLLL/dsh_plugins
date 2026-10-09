@@ -136,6 +136,59 @@ export function parseProcesses(text) {
   return rows;
 }
 
+/** Every process's parent, for the one question that needs a family tree. */
+export const ANCESTRY_COMMAND = "ps -eo pid=,ppid=,args= 2>/dev/null";
+
+/**
+ * Parse `ps -eo pid=,ppid=,args=` into `pid -> { ppid, args }`.
+ *
+ * The command line is kept whole rather than reduced to a basename, because the
+ * question this answers — *which application bundle* owns a process — is a
+ * property of the path, and `comm` reports only the last component.
+ *
+ * @param {string} text
+ * @returns {Map<number, {ppid: number, args: string}>}
+ */
+export function parseAncestry(text) {
+  const rows = new Map();
+  for (const line of String(text ?? "").split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s*(.*)$/.exec(line);
+    if (match === null) continue;
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    rows.set(pid, { ppid: Number(match[2]), args: match[3] ?? "" });
+  }
+  return rows;
+}
+
+/**
+ * The macOS application bundle that owns a process.
+ *
+ * Found by walking up the parents until a command line mentions a path inside a
+ * `.app`, which is the only general answer to "which window is this session in?"
+ * for an agent that some *application* is running rather than a terminal — the
+ * Codex CLI inside ChatGPT.app, an agent embedded in an IDE.
+ *
+ * The **outermost** bundle wins, and it is the first one met on the way up:
+ * `/Applications/ChatGPT.app/…/CodexCLI.app/…/codex` is a window of ChatGPT.app,
+ * and that is the app worth bringing forward.
+ *
+ * @param {Map<number, {ppid: number, args: string}>} ancestry
+ * @param {number} pid
+ * @returns {{path: string, name: string}|null}
+ */
+export function owningApplication(ancestry, pid) {
+  let current = Number(pid);
+  for (let depth = 0; depth < 16 && Number.isInteger(current) && current > 1; depth += 1) {
+    const row = ancestry instanceof Map ? ancestry.get(current) : undefined;
+    if (row === undefined) return null;
+    const bundle = /(\/[^\s]*?\.app)\//.exec(row.args ?? "");
+    if (bundle !== null) return { path: bundle[1], name: basename(bundle[1]).replace(/\.app$/, "") };
+    current = row.ppid;
+  }
+  return null;
+}
+
 /**
  * One process's working directory, portably enough for both ends.
  *

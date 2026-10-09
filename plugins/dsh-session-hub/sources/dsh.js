@@ -132,19 +132,6 @@ function buildDsh(file, stats, buffer) {
 
 /** Claude's first human message can carry a platform wrapper; keep the question. */
 
-/**
- * A feature probe, not a version guess: `@deepseek-ai/dsh`'s CLI dispatches
- * through `import.meta.main`, so on a Node without it the process does nothing
- * at all — **exit 0, no output**, which from here is indistinguishable from an
- * agent that hung. Asking the runtime itself is exact and stays right if the
- * feature is ever backported.
- */
-const NODE_PROBE = 'node --input-type=module -e "process.exit(import.meta.main === true ? 0 : 1)" 2>/dev/null';
-
-/** What to say instead of exiting silently. Measured: homebrew node@22.16.0. */
-const NEEDS_NEW_NODE =
-  '{ printf "dsh acp needs a Node with import.meta.main (>=24.2, or >=22.19 if backported): found %s\\n" "$(node -v 2>/dev/null || echo no-node)" >&2; exit 127; }';
-
 export default defineAdapter({
   id: "dsh",
   sessionFile: (card) => ({ path: dirname(card.file), kind: "directory", label: handoffName(card) }),
@@ -154,34 +141,6 @@ export default defineAdapter({
   // A DSH session is opened in the DSH UI, not by launching anything.
   clientOwned: true,
   resumeCommand: () => null,
-  /**
-   * DSH's own ACP server — the `acp` profile the CLI ships.
-   *
-   * Declared so a session on another machine can be driven from here: over there
-   * there is no DSH window to hand it to, and reading its store is all this panel
-   * could do otherwise. Started through `npx` for the same reason the other four
-   * are — the command exists wherever node does, rather than only where somebody
-   * remembered to install DSH. The version is pinned to the one this plugin is
-   * built against, because the session store it resumes is that version's format.
-   *
-   * What it is *not*: the live agent. A DSH agent is this process
-   * (`liveness: "registry"`), so `dsh acp` is a second DSH process that resumes
-   * the session from the store — the record, not the running turn. Locally the
-   * DSH window is still the better client; the app says as much about this
-   * profile ("automation-only … omits interactive UI features"), and it is why
-   * the chat way is offered but the window is not taken away.
-   *
-   * `coldStartMs` is measured, not guessed: on a machine that has never had DSH,
-   * `npx` took 4m39s to fetch it before the server could even print its first
-   * frame (and then it installs its own profile with pnpm). The other four
-   * declarations are thin wrappers and are up in seconds, so this clock is per
-   * declaration rather than a bigger number for everyone.
-   */
-  acp: {
-    command: "sh",
-    args: ["-c", `${NODE_PROBE} || ${NEEDS_NEW_NODE}; exec npx -y --package=@deepseek-ai/dsh@0.2.0-rc.2 dsh acp`],
-    coldStartMs: 10 * 60 * 1000,
-  },
   root: () => join(dshHome(), "sessions"),
   // DSH keeps its provider keys here, so the body is marked sensitive: the panel
   // asks before putting a credential on screen.

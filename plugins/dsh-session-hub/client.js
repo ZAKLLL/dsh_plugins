@@ -66,7 +66,8 @@ window.__ModuleLoader__.load({
       onlyRunning: "Running only",
       noComposer: "Open a conversation first — the draft lives in the composer.",
       dragHint: "Drag a card into the composer to hand its history to the agent.",
-      inserted: "Transcript added to the draft — press Enter to send.",
+      inserted: "Session reference added to the draft — press Enter to send.",
+      insertRefused: "The composer would not take the reference. Copy it from here:",
       failed: "Failed: {message}",
       count: "{n} sessions",
       countOf: "{n} of {total}",
@@ -123,25 +124,11 @@ window.__ModuleLoader__.load({
       focusIn: "Jump to the {terminal} window it is already running in",
       openInVscode: "Open this project in VS Code",
       detailModel: "Model",
-      acpPlaceholder: "Ask {label} …",
-      acpInputHint: "This conversation is held by the agent itself; typing here sends it a turn",
-      acpWhoHint: "Answers come from {label}, which keeps the record",
-      acpWhereHint: "The agent runs on {machine}, over SSH — the workspace and the record stay there",
-      permissionTitle: "{label} is asking to do something",
-      permissionNote: "Only the options this agent offered are shown. Ignoring it refuses it once, and it times out after 5 minutes.",
-      allowOnce: "Allow once",
-      allowAlways: "Always allow",
-      rejectOnce: "Refuse",
-      rejectAlways: "Always refuse",
-      acpSend: "Send",
-      acpStop: "End",
       openWaysTitle: "Open this session",
-      wayChat: "Chat with the agent (opens a new view)",
       wayApp: "Open in {label}",
       wayTerminal: "Resume in a terminal",
-      waysChatNote: "Opens a second conversation: the one on screen is left alone, and the record still belongs to the agent itself — this is only its view.",
-      wayStarting: "Starting the agent… a machine that has never run it may need a few minutes the first time.",
-      chatOpened: "Chatting with {label} — the record stays with it",
+      wayFocus: "Jump to {label}",
+      wayFocusAny: "Jump to its window",
       modeListHint: "Every session found on this machine, grouped",
       modeLiveHint: "What the agents are doing right now",
       filterAllHint: "Do not filter by agent",
@@ -161,12 +148,17 @@ window.__ModuleLoader__.load({
       readSession: "Read this conversation",
       loading: "Loading…",
       you: "You",
+      appContext: "App context",
+      appContextWidget: "widget state",
+      appContextApp: "app message",
       noTurns: "This session recorded no turns",
       truncatedNote: "Showing the newest turns of {n}",
       focused: "Switched to its {terminal} window",
+      jumpNone: "Nowhere to jump: {message}",
       referenceNone: "This session has no store that can be referenced",
       liveHint: "Select a tile for detail",
       detailDir: "Directory",
+      detailOpen: "Opening it",
       detailUptime: "Up for",
       detailCpu: "CPU",
       detailMem: "Memory",
@@ -215,6 +207,8 @@ window.__ModuleLoader__.load({
       configUnsaved: "Unsaved changes",
       configReadOnly: "This file is {bytes} — too large to edit here",
       openNone: "Cannot open this session here: {message}",
+      blockedOwned: "{agent} sessions are opened by {agent} on that machine — there is no terminal here to resume one in",
+      blockedNothing: "There is nothing here that can open this session",
       typedInTerminal: "Typing it into this window's terminal",
       terminalFallback: "Could not type it into the terminal: {message}",
       hostsMode: "Machines",
@@ -276,8 +270,9 @@ window.__ModuleLoader__.load({
       running: "运行中",
       onlyRunning: "只看运行中",
       noComposer: "请先打开一个对话——草稿住在输入框里。",
-      dragHint: "把卡片拖进输入框，即可把会话历史交给当前 agent。",
-      inserted: "会话历史已放进输入框，回车即可发送。",
+      dragHint: "把卡片拖进输入框，即可把会话原始文件引用交给当前 agent。",
+      inserted: "会话引用已放进输入框，回车即可发送。",
+      insertRefused: "输入框没有接受这条引用，可以直接从这里复制：",
       failed: "失败：{message}",
       count: "{n} 个会话",
       countOf: "{n} / {total}",
@@ -334,25 +329,11 @@ window.__ModuleLoader__.load({
       focusIn: "跳到它正在运行的 {terminal} 窗口",
       openInVscode: "用 VS Code 打开这个项目",
       detailModel: "模型",
-      acpPlaceholder: "对 {label} 说…",
-      acpInputHint: "这条对话由原 agent 持有；在这里输入就是给它发一轮",
-      acpWhoHint: "回答来自 {label}，记录也保存在它那边",
-      acpWhereHint: "agent 跑在 {machine} 上（走 SSH）——工作区和记录都留在那边",
-      permissionTitle: "{label} 想做一件事，需要你点头",
-      permissionNote: "只列出这个 agent 自己给的选项。不回答就是拒绝一次；5 分钟后自动拒绝。",
-      allowOnce: "允许一次",
-      allowAlways: "总是允许",
-      rejectOnce: "拒绝",
-      rejectAlways: "总是拒绝",
-      acpSend: "发送",
-      acpStop: "结束",
       openWaysTitle: "打开方式",
-      wayChat: "跟它对话（新开一条视图）",
       wayApp: "用 {label} 打开",
       wayTerminal: "在终端里继续",
-      waysChatNote: "会新开一条会话，你现在看的这条不动；记录仍由原 agent 自己保存——这里只是它的视图。",
-      wayStarting: "正在启动 agent……那台机器上第一次跑可能要几分钟。",
-      chatOpened: "已与 {label} 开始对话——记录仍在它那边",
+      wayFocus: "跳到 {label}",
+      wayFocusAny: "跳到它的窗口",
       modeListHint: "这台机器上找到的全部会话，按组列出",
       modeLiveHint: "各个 agent 此刻在做什么",
       filterAllHint: "不按 agent 筛选",
@@ -372,12 +353,17 @@ window.__ModuleLoader__.load({
       readSession: "阅读这条会话",
       loading: "加载中…",
       you: "你",
+      appContext: "应用上下文",
+      appContextWidget: "组件状态",
+      appContextApp: "应用消息",
       noTurns: "这条会话没有记录任何发言",
       truncatedNote: "只显示最新的若干轮（共 {n} 轮）",
       focused: "已切换到它的 {terminal} 窗口",
+      jumpNone: "跳不过去：{message}",
       referenceNone: "这条会话没有可作为引用目标的存储",
       liveHint: "点方块看详情",
       detailDir: "目录",
+      detailOpen: "打开方式",
       detailUptime: "运行时长",
       detailCpu: "CPU",
       detailMem: "内存",
@@ -426,6 +412,8 @@ window.__ModuleLoader__.load({
       configUnsaved: "有未保存的修改",
       configReadOnly: "该文件 {bytes}，太大，不在这里编辑",
       openNone: "无法在这里打开这条会话：{message}",
+      blockedOwned: "{agent} 会话由那台机器上的 {agent} 自己打开，终端里没法续接",
+      blockedNothing: "这里没有能打开这条会话的方式",
       typedInTerminal: "已输入到这个窗口的终端里",
       terminalFallback: "没能在终端里输入：{message}",
       hostsMode: "机器",
@@ -621,21 +609,6 @@ window.__ModuleLoader__.load({
 .sh-way-label{flex:1;min-width:0}
 .sh-way-id{color:var(--dsw-alias-label-tertiary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px}
 .sh-ways-note{margin-top:2px;line-height:1.5}
-.sh-ways-busy{color:var(--dsw-alias-label-secondary);margin-top:2px;line-height:1.5}
-.sh-acp-dock{align-items:center;gap:6px;flex-wrap:wrap;display:flex;width:100%}
-.sh-acp-dock-who{background:var(--dsw-alias-bg-layer-2);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-secondary);flex:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;padding:1px 6px}
-.sh-acp-dock-where{background:var(--dsw-alias-bg-layer-2);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-tertiary);border:1px dashed var(--dsw-alias-border-l2);flex:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;padding:1px 6px}
-.sh-acp-perm{border:1px solid var(--dsw-alias-state-warn-primary,#c08a2e);background:var(--dsw-alias-bg-layer-2);border-radius:var(--dsw-radius-s,var(--dsw-radius-xs));display:flex;flex-direction:column;gap:6px;margin-bottom:6px;padding:8px 10px;width:100%}
-.sh-acp-perm-head{align-items:center;gap:6px;display:flex;flex-wrap:wrap}
-.sh-acp-perm-title{color:var(--dsw-alias-label-primary);font-size:12px;font-weight:600}
-.sh-acp-perm-kind{background:var(--dsw-alias-bg-layer-1);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-tertiary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;padding:1px 6px}
-.sh-acp-perm-detail{background:var(--dsw-alias-bg-layer-1);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-secondary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;margin:0;max-height:120px;overflow:auto;padding:6px 8px;white-space:pre-wrap;word-break:break-all}
-.sh-acp-perm-actions{gap:6px;display:flex;flex-wrap:wrap}
-.sh-acp-perm-allow{border-color:var(--dsw-alias-state-warn-primary,#c08a2e)}
-.sh-acp-perm-note{color:var(--dsw-alias-label-tertiary);font-size:10.5px;line-height:1.5}
-.sh-acp-dock-input{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border-radius:var(--dsw-radius-xs);outline:none;flex:1 1 200px;min-width:0;padding:5px 8px;font:inherit;font-size:12px}
-.sh-acp-dock-input:focus{border-color:var(--dsw-alias-brand-primary)}
-.sh-acp-dock-error{color:var(--dsw-alias-state-error-primary);flex-basis:100%;font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sh-steps-toggle{border:0;background:0 0;color:var(--dsw-alias-label-tertiary);cursor:pointer;font:inherit;align-items:center;gap:5px;padding:2px 0;display:flex;font-size:11px;text-align:left}
 .sh-steps-toggle:hover{color:var(--dsw-alias-label-secondary)}
 .sh-steps-toggle:focus-visible{outline:2px solid var(--color-blue-500);outline-offset:2px;border-radius:var(--dsw-radius-xs)}
@@ -644,6 +617,7 @@ window.__ModuleLoader__.load({
 .sh-turn-dot{border-radius:50%;flex:none;width:6px;height:6px}
 .sh-turn-dot-user{background:var(--color-blue-500)}
 .sh-turn-dot-assistant{background:var(--color-green-500)}
+.sh-turn-dot-context{background:var(--dsw-alias-state-business-primary,var(--color-blue-500))}
 .sh-turn-who{color:var(--dsw-alias-label-tertiary);font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.06em}
 .sh-turn-at{color:var(--dsw-alias-label-caption,var(--dsw-alias-label-tertiary));flex:none;font-variant-numeric:tabular-nums;font-size:10px}
 .sh-turn-body{flex-direction:column;gap:5px;min-width:0;display:flex;padding-left:12px}
@@ -790,8 +764,6 @@ window.__ModuleLoader__.load({
     const fallback = createStore(null);
     /** The running session awaiting a stop confirmation, or null. */
     const killing = createStore(null);
-    /** Live ACP conversations by the DSH session they render in. */
-    const chats = createStore(new Map());
     /** Bumped after a destructive change so every mounted body reloads. */
     const revision = createStore(0);
     /**
@@ -826,6 +798,27 @@ window.__ModuleLoader__.load({
       toastTimer = setTimeout(() => panel.set({ ...panel.get(), toast: null }), 4600);
     }
 
+    /**
+     * Report what became of a draft insertion.
+     *
+     * The old code said "inserted" whenever the API call returned, which is not
+     * the same thing: the composer can refuse a caret insertion and the fallback
+     * can replace an empty draft with nothing visible. A refusal is worth
+     * showing — and worth showing the text itself, since then the person can
+     * copy the reference instead of having no way forward.
+     *
+     * @param outcome - `"caret"`, `"replaced"`, or `"refused"` (see `insertIntoDraft`).
+     * @param text - what was being inserted, for the refusal notice.
+     */
+    function reportInsertion(outcome, text, t, announce) {
+      if (outcome !== "refused") {
+        announce(t("inserted"));
+        return;
+      }
+      console.warn("[dsh-session-hub] the composer refused the reference:", text);
+      announce(`${t("insertRefused")}\n${text}`, true);
+    }
+
     /** A stable no-op, so slot props never change identity between renders. */
     function noop() {}
 
@@ -833,22 +826,75 @@ window.__ModuleLoader__.load({
      * Host transport
      * ---------------------------------------------------------------- */
 
-    async function hub(op, payload) {
+    /** One request, with a refusal turned into a tagged error. */
+    async function request(op, payload) {
       const response = await fetch(ROUTE, {
         method: "POST",
         credentials: "same-origin",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ op, ...payload }),
       });
-      if (!response.ok) throw new Error(`session-hub ${op}: HTTP ${response.status}`);
+      // The body is read even for a failure status, and on purpose: the route
+      // answers a server-side throw as `{ok:false, error}` with a 500, so the
+      // actionable half arrives *in* that body. Throwing on the status alone is
+      // what turned a Host-side throw into a toast that only said "HTTP 500".
       const body = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(body?.error ?? `session-hub ${op}: HTTP ${response.status}`);
+      }
       if (body?.ok !== true) {
         // A Host that does not know this operation is a stale generation, so the
         // message names the operations it does know.
         const supported = Array.isArray(body?.supported) ? ` — host answers: ${body.supported.join(", ")}` : "";
-        throw new Error(`${body?.error ?? `session-hub ${op} failed`}${supported}`);
+        const error = new Error(`${body?.error ?? `session-hub ${op} failed`}${supported}`);
+        // Why the Host said no, when it said more than a sentence. Only one code
+        // changes what the caller should do (`connecting`), so only that one is
+        // carried; everything else is an ordinary failure.
+        if (typeof body?.code === "string") error.code = body.code;
+        throw error;
       }
       return body;
+    }
+
+    /**
+     * Wait until the machine that is being dialled has answered.
+     *
+     * Bounded on purpose: a machine that never answers is still a failure, and
+     * the probe has its own ssh timeouts long before this matters.
+     */
+    async function waitForEnvironment() {
+      for (let attempt = 0; attempt < 120; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const status = await request("environment", { action: "status" }).catch(() => null);
+        if (status === null || status.active?.checking !== true) return;
+      }
+    }
+
+    /**
+     * One op, with the one retry that keeps a switch from looking like a failure.
+     *
+     * A store operation that lands while a machine is being dialled is refused
+     * **on purpose** — this machine's store must never be shown under another
+     * machine's name — with the Host's marker `resolving pro14…`. But a reader
+     * that fired in that window showed it as a red 「失败：resolving pro14…」
+     * directly under a banner still saying 「正在连接 pro14…」: two messages, one
+     * of them wrong, for a machine that was answering normally. So an operation
+     * refused for *that* reason waits for the answer the panel is already
+     * waiting for and asks once more. Measured on `pro14`: the wait is the
+     * machine's own ssh time (28s there), and the retry then succeeds.
+     *
+     * Asking again is safe for a write as much as for a read: a refused
+     * operation never ran (`environmentGuard` answers before the handler), so
+     * this is not a retry of something that may already have happened.
+     */
+    async function hub(op, payload, options = {}) {
+      try {
+        return await request(op, payload);
+      } catch (error) {
+        if (error?.code !== "connecting" || options.waited === true) throw error;
+        await waitForEnvironment();
+        return hub(op, payload, { waited: true });
+      }
     }
 
     /**
@@ -880,6 +926,28 @@ window.__ModuleLoader__.load({
       return result;
     }
 
+    /**
+     * Is the panel pointed at a machine that has not answered yet?
+     *
+     * The third state, between "here" and "broken": the click lands at once and
+     * the answer takes as long as that machine's ssh takes. Nothing that reads a
+     * store may run in that window, and nothing may call it a failure either —
+     * which is what turned the Host's internal marker `resolving pro14…` into a
+     * red 「失败：resolving pro14…」 under a banner saying 「正在连接 pro14…」.
+     */
+    function isConnecting() {
+      return environment.get()?.active?.checking === true;
+    }
+
+    /** The banner's own sentence, for anywhere else that has to say it. */
+    function connectingCopy(t) {
+      const snapshot = environment.get() ?? {};
+      const active = snapshot.active ?? null;
+      const label =
+        (snapshot.environments ?? []).find((entry) => entry.id === active?.id)?.label ?? active?.label ?? active?.id;
+      return t("envConnecting", { label });
+    }
+
     /* ---------------------------------------------------------------- *
      * Formatting
      * ---------------------------------------------------------------- */
@@ -903,6 +971,23 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Why a row has nothing that can open it, in the panel's own words.
+     *
+     * The Host sends facts, not a sentence: that an application-owned session on
+     * another machine has no window here to open it in. The wording is here
+     * because this is where the language lives — the Host has no locale.
+     */
+    function blockedMessage(card, t) {
+      const blocked = card?.blocked;
+      if (blocked === null || blocked === undefined) return null;
+      const parts = [];
+      if (blocked.clientOwned === true && blocked.remote === true) {
+        parts.push(t("blockedOwned", { agent: card.agentLabel }));
+      }
+      return parts.length === 0 ? t("blockedNothing") : parts.join("；");
+    }
+
+    /**
      * What the open action will do, for its tooltip.
      *
      * A session cmux is already running gets focused rather than resumed, so the
@@ -910,7 +995,22 @@ window.__ModuleLoader__.load({
      * very different things.
      */
     function sessionOpenTitle(t, session) {
-      if (session.agent === "dsh") return t("openInDsh");
+      // A row with nothing that can open it says so on the button itself: the
+      // click still explains, but this is what teaches without one. And the DSH
+      // shortcut is a *local* one — remotely that session belongs to the other
+      // machine's DSH, so "open in DSH" there is the same lie in miniature.
+      const blocked = blockedMessage(session, t);
+      if (blocked !== null) return blocked;
+      if (session.agent === "dsh") {
+        // Which DSH it is decides what the button means, and the ways say it
+        // without asking anything: the terminal way is the *local* hand-off to
+        // the DSH window. A DSH row without one is on another machine, and
+        // `blockedMessage` has already spoken for it — this is the belt to that
+        // brace, for a Host that reported no ways at all.
+        const ids = (Array.isArray(session.ways) ? session.ways : []).map((way) => way.id);
+        if (ids.includes("terminal")) return t("openInDsh");
+        return t("blockedNothing");
+      }
       if (typeof session.surfaceId === "string" && session.surfaceId !== "") return t("focusIn", { terminal: "cmux" });
       return [t("resumeIn", { terminal: "cmux" }), session.resumeCommand].filter(Boolean).join(" — ");
     }
@@ -1405,26 +1505,58 @@ window.__ModuleLoader__.load({
      * slot carrying the agent colour and the live pulse, one ellipsized title,
      * and a right-aligned time that gives way to the hover actions.
      */
+
+    /**
+     * The text a session hands to the composer: the store path as an `@`
+     * reference, plus the Host's prompt around it.
+     *
+     * One resolver for both verbs, because the `@` button and a drag are
+     * supposed to produce the same thing — the person asked for exactly that,
+     * and two copies of the fallback is how they drift. Module scope because the
+     * drag hook needs it, and the hook is shared by the list and the live view.
+     *
+     * @param card - the session being handed over.
+     * @param cached - the prefetched prompt, when a hover already fetched it.
+     * @returns the prompt, the bare `@<path>` reference, or `""` when the card
+     *   carries no path at all.
+     */
+    function handoffText(card, cached) {
+      if (typeof cached === "string" && cached !== "") return cached;
+      const path = typeof card?.file === "string" ? card.file : "";
+      return path === "" ? "" : `@${path}`;
+    }
+
     /**
      * Dragging a session out of the panel and into the composer.
      *
-     * Shared by the session list and the live view: the payload is a `File`
-     * carrying the transcript when the prefetch has landed, plus a readable
-     * text fallback for anything that refuses file items.
+     * The payload is the session's **original store artifact** written as a
+     * reference — `@<path>` plus the prompt that says what to do with it — so
+     * the agent reads the conversation where its own agent wrote it. It is not
+     * a transcript blob: a dropped `File` has no path (the browser never hands
+     * one to a synthetic file), so the drop could only ever show a file name and
+     * the agent had to parse an export instead of the real store.
+     *
+     * The Host resolves which artifact that is, because only the adapter knows
+     * a dialect's answer — a `.jsonl`, a rollout, DSH's own frame directory.
      */
     function useSessionDrag({ card, transcriptCache, onDragState }) {
       /**
-       * Fetch (and cache) the transcript so `dragstart` can carry it.
+       * Fetch (and cache) that payload so `dragstart` can carry it.
        *
        * `dragstart` cannot await, so the fetch has to have finished before the
        * drag begins. Hover is the earliest signal; a press is the last one that
-       * still leaves any time, and a focus is what a keyboard drag gets.
+       * still leaves any time, and a focus is what a keyboard drag gets. Losing
+       * the fetch is not fatal — `dragstart` still writes the path itself — so a
+       * failed prefetch deletes the entry and the next hover retries.
        */
       const prefetch = React.useCallback(() => {
         if (transcriptCache.has(card.key)) return;
         transcriptCache.set(card.key, null);
-        hub("transcript", { key: card.key })
-          .then((result) => transcriptCache.set(card.key, result.markdown))
+        hub("handoff", { key: card.key })
+          .then((result) => {
+            if (typeof result?.prompt === "string" && result.prompt !== "") transcriptCache.set(card.key, result.prompt);
+            else transcriptCache.delete(card.key);
+          })
           .catch(() => transcriptCache.delete(card.key));
       }, [card.key, transcriptCache]);
 
@@ -1435,26 +1567,24 @@ window.__ModuleLoader__.load({
           // mid-drag cancels the drag in some browsers.
           onDragState(true);
 
-          const text = transcriptCache.get(card.key);
-          const ready = typeof text === "string" && text !== "";
-          // Name the file after the session, not after the store path: this name
-          // is what the drop shows as a chip, and `claude-<slug>.md` reads as a
-          // stray file rather than as the conversation that was dragged.
-          const name = `${card.agentLabel} · ${slugify(card.title, 60)}.md`;
+          const cached = transcriptCache.get(card.key);
+          // The same resolver the `@` button uses, so the two verbs cannot drift:
+          // prefetched prompt when the hover landed, otherwise the card's own
+          // path as a bare reference. Never the old "history still loading"
+          // placeholder — that handed the agent nothing to read.
+          const text = handoffText(card, cached);
 
           try {
             event.dataTransfer.effectAllowed = "copy";
             // `text/plain` is the only representation this composer inserts
-            // literally, and it is what every text-only drop target reads — so it
-            // carries the transcript itself, not a path to it. The Host resolves
-            // the attachment route separately; either way the content arrives.
-            event.dataTransfer.setData(
-              "text/plain",
-              ready ? text : `${card.agentLabel} · ${card.title}\n${card.file}\n\n(history still loading — hover the row a moment and drag again)`,
-            );
-            if (ready) event.dataTransfer.items.add(new File([text], name, { type: "text/markdown" }));
+            // literally, and it is what every text-only drop target reads — so
+            // the path is what travels here.
+            event.dataTransfer.setData("text/plain", text);
+            // Deliberately no `File` item: one would be added to the draft as an
+            // attachment chip showing only its name, which is the behaviour this
+            // replaces.
           } catch {
-            /* A browser that refuses File items still carries the text payload. */
+            /* A drop target outside this app still reads whatever it can. */
           }
         },
         [card, transcriptCache, onDragState],
@@ -1464,7 +1594,7 @@ window.__ModuleLoader__.load({
       return { prefetch, onDragStart, onDragEnd };
     }
 
-    function SessionRow({ card, t, onContinue, onOpen, onDelete, onToggleTree, onTogglePin, transcriptCache, onDragState, now, running, cmuxAvailable, showAgent, depth = 0, descendants = 0, open = false, pinned = false }) {
+    function SessionRow({ card, t, onContinue, onReference, onOpen, onDelete, onToggleTree, onTogglePin, transcriptCache, onDragState, now, running, cmuxAvailable, showAgent, depth = 0, descendants = 0, open = false, pinned = false }) {
       const [busy, setBusy] = React.useState(false);
       const { prefetch, onDragStart, onDragEnd } = useSessionDrag({ card, transcriptCache, onDragState });
 
@@ -1477,12 +1607,18 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const openTitle = card.agent === "dsh"
-        ? t("openInDsh")
+      // Which DSH it is comes from the row's own ways, the same way
+      // `sessionOpenTitle` reads it: the terminal way is the *local* hand-off to
+      // the DSH window.
+      const wayIds = (Array.isArray(card.ways) ? card.ways : []).map((way) => way.id);
+      const openTitle = blockedMessage(card, t) ?? (card.agent === "dsh"
+        ? wayIds.includes("terminal")
+          ? t("openInDsh")
+          : t("blockedNothing")
         : [
             t("resumeIn", { terminal: cmuxAvailable ? "cmux" : "Terminal" }),
             card.resumeCommand,
-          ].filter(Boolean).join(" — ");
+          ].filter(Boolean).join(" — "));
 
       return h(
         "div",
@@ -1624,27 +1760,61 @@ window.__ModuleLoader__.load({
       const LivePanel = makeLivePanel(t);
 
       /**
-       * Put one session's history into the draft of the session on screen.
-       *
-       * Shared by the session list and the live view so both offer the same
-       * verb; the caller supplies the composer it should write into.
+       * Resolve the hand-off text through the Host, so the adapter names the
+       * artifact. Falls back to the card's own path, which is the same path for
+       * every agent whose store is a single file.
        */
+      async function handoffThrough(card, cached = null) {
+        try {
+          const result = await hub("handoff", { key: card.key });
+          return handoffText(card, result?.prompt ?? cached);
+        } catch (caught) {
+          console.warn("[dsh-session-hub] handoff failed, using the card path", caught);
+          return handoffText(card, cached);
+        }
+      }
+
       /**
-       * Put `text` into the draft of the session on screen.
+       * Write text into the composer's draft.
        *
-       * Insertion at the caret is preferred and a whole-draft replacement is the
-       * fallback, because losing the text entirely is the one unacceptable
-       * outcome. Shared by every verb that writes into the composer.
+       * `insertText` is caret-anchored and guarded: the public face takes the
+       * span from `captureInsertion`, and the shell refuses it when the draft's
+       * revision moved or the input machine is mid-adjudication. That refusal
+       * used to be invisible — the whole-draft fallback ran, and when the draft
+       * happened to be empty the person saw nothing at all. So: retry once with
+       * a fresh span (the cheap case is a revision that moved between the two
+       * calls), then fall back to replacing the draft outright, because losing
+       * the text entirely is the one unacceptable outcome. The answer says which
+       * one happened so the caller can tell "inserted at the caret" from
+       * "replaced the draft", and can say so when neither worked.
+       *
+       * @returns `"caret"`, `"replaced"`, or `"refused"`.
        */
       function insertIntoDraft(actions, text) {
-        let inserted = false;
-        try {
-          const span = actions.captureInsertion();
-          inserted = actions.insertText(text, span) === true;
-        } catch {
-          inserted = false;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            const span = actions.captureInsertion();
+            // A refusal is `false`; a runtime that answers asynchronously gives a
+            // thenable. Both are truthy-checked the same way, so neither shape
+            // can masquerade as success the way `=== true` did on a promise.
+            const applied = actions.insertText(text, span);
+            if (applied === true) return "caret";
+            if (applied !== false && applied !== undefined && applied !== null && typeof applied.then === "function") {
+              // Cannot await here without making every caller async; the promise
+              // form is treated as accepted and the caller re-reads the draft.
+              return "caret";
+            }
+          } catch (caught) {
+            console.warn("[dsh-session-hub] insertText failed", caught);
+          }
         }
-        if (!inserted) actions.setDraft(text);
+        try {
+          actions.setDraft(text);
+          return "replaced";
+        } catch (caught) {
+          console.warn("[dsh-session-hub] setDraft failed", caught);
+          return "refused";
+        }
       }
 
       async function continueSession(card, composerFace, close) {
@@ -1656,8 +1826,7 @@ window.__ModuleLoader__.load({
         }
         try {
           const result = await hub("continue", { key: card.key, currentSessionId: liveSessionId });
-          insertIntoDraft(actions, result.prompt ?? "");
-          say(t("inserted"));
+          reportInsertion(insertIntoDraft(actions, result.prompt ?? ""), result.prompt ?? "", t, say);
           close();
         } catch (caught) {
           say(t("failed", { message: String(caught?.message ?? caught) }), true);
@@ -1667,24 +1836,26 @@ window.__ModuleLoader__.load({
       /**
        * Write a reference to this session into the draft.
        *
-       * Which reference — a native DSH mention, or an `@` to the session's own
-       * store artifact — is the Host's answer, because it depends on the agent.
+       * The same payload a drag carries: the artifact path as an `@` reference
+       * plus the prompt that says to read the original store and continue. A
+       * native DSH session mention used to go in here instead, and it arrived as
+       * plain text (`@[label](dsh-session:…)`) because a plugin gets
+       * `insertText` and not the chip API — so the agent saw a label and no
+       * path. Citing the store works for every agent, including DSH.
        */
       async function referenceSession(card, composerFace, close) {
         const actions = composerFace?.inputActions ?? null;
-        const liveSessionId = composerFace?.sessionId ?? null;
         if (actions === null || actions === undefined) {
           say(t("noComposer"), true);
           return;
         }
         try {
-          const result = await hub("reference", { key: card.key, currentSessionId: liveSessionId });
-          if (typeof result.text !== "string" || result.text === "") {
+          const text = await handoffThrough(card);
+          if (text === "") {
             say(t("referenceNone"), true);
             return;
           }
-          insertIntoDraft(actions, result.text);
-          say(t("inserted"));
+          reportInsertion(insertIntoDraft(actions, text), text, t, say);
           close();
         } catch (caught) {
           say(t("failed", { message: String(caught?.message ?? caught) }), true);
@@ -1872,45 +2043,27 @@ window.__ModuleLoader__.load({
       }
 
       async function openSession(card, close, via = null, at = null) {
+        // Nothing can open this row, and the answer is known *before* the round
+        // trip: saying it here means the click explains itself instead of coming
+        // back with an internal sentence from the Host.
+        if (Array.isArray(card.ways) && card.ways.length === 0) {
+          say(blockedMessage(card, t) ?? t("openNone", { message: card.agentLabel }), true);
+          return;
+        }
+
+        // One way needs no question — and it is *that* way, not whatever the Host
+        // would do by default: a row that can only be talked to must not come
+        // back saying it cannot be resumed in a terminal.
+        if (via === null && Array.isArray(card.ways) && card.ways.length === 1) {
+          via = card.ways[0].id;
+        }
+
         // More than one way to open it means the person should pick, and the ways
         // come from the adapter's declarations — this is not a hardcoded menu.
         // One way needs no question; asking would just be a click in the way.
         if (via === null && Array.isArray(card.ways) && card.ways.length > 1) {
           ways.set({ card, at });
           close?.();
-          return;
-        }
-
-        if (via === "chat") {
-          try {
-            const opened = await hub("chat", { action: "open", key: card.key });
-            if (opened.ok !== true) {
-              say(t("failed", { message: opened.error }), true);
-              return;
-            }
-            // Remember it, so the dock above the composer knows there is a live
-            // conversation for this session and can send turns into it.
-            const next = new Map(chats.get());
-            next.set(opened.sessionId, {
-              key: card.key,
-              agent: card.agent,
-              agentLabel: card.agentLabel,
-              // Which machine the agent runs on, so the dock can say so: a
-              // conversation about `/home/zakl` on a Mac is a surprising thing.
-              environment: typeof opened.environment === "string" ? opened.environment : null,
-            });
-            chats.set(next);
-            const uiWorkspace = faces.uiWorkspace();
-            if (uiWorkspace === null) {
-              say(t("failed", { message: "uiWorkspace unavailable" }), true);
-              return;
-            }
-            uiWorkspace.openSession(opened.sessionId);
-            close?.();
-            say(t("chatOpened", { label: card.agentLabel }));
-          } catch (caught) {
-            say(t("failed", { message: String(caught?.message ?? caught) }), true);
-          }
           return;
         }
 
@@ -1948,7 +2101,10 @@ window.__ModuleLoader__.load({
           } else if (result.kind === "desktop") {
             say(t("openedEditor", { editor: result.terminal ?? "the app" }));
           } else if (result.kind === "focus") {
-            say(t("focused", { terminal: result.terminal ?? "cmux" }));
+            // An app jump has no terminal to name, so it names itself.
+            say(t("focused", { terminal: result.label ?? result.terminal ?? "cmux" }));
+          } else if (result.kind === "focus-unavailable") {
+            say(t("jumpNone", { message: result.reason ?? "" }), true);
           } else if (result.kind === "cmux-failed") {
             // cmux was the transport and it refused. Ask before opening anything
             // else: a second terminal beside the one that was asked for is the
@@ -2634,7 +2790,11 @@ window.__ModuleLoader__.load({
                           onClick: () => {
                             setEditing(isEditing ? null : host.alias);
                             setAdding(false);
-                            setDraft({ label: host.label ?? "", home: host.home ?? "", dshHome: host.dshHome ?? "" });
+                            setDraft({
+                              label: host.label ?? "",
+                              home: host.home ?? "",
+                              dshHome: host.dshHome ?? "",
+                            });
                           },
                         },
                         t("hostsEdit"),
@@ -2730,7 +2890,11 @@ window.__ModuleLoader__.load({
             setRunningKeys(new Set(rows.filter((session) => session.running === true).map((session) => session.key)));
             setNow(Date.now());
           } catch (caught) {
-            setError(String(caught?.message ?? caught));
+            // `hub` already waits out a machine that is being dialled, so this is
+            // the case where it still had not answered. The banner above is saying
+            // exactly that, and a red box repeating the Host's marker under it
+            // would contradict it.
+            setError(caught?.code === "connecting" ? null : String(caught?.message ?? caught));
           } finally {
             setLoading(false);
           }
@@ -3103,12 +3267,10 @@ window.__ModuleLoader__.load({
               { className: "sh-scroll" },
               error !== null
                 ? h("div", { className: "sh-empty" }, t("failed", { message: error }))
+                : visible.length === 0 && (loading || isConnecting())
+                  ? h("div", { className: "sh-empty" }, isConnecting() ? connectingCopy(t) : t("refreshing"))
                 : visible.length === 0
-                  ? h(
-                      "div",
-                      { className: "sh-empty" },
-                      loading ? t("refreshing") : [t("empty"), t("emptyHint")].join(" "),
-                    )
+                  ? h("div", { className: "sh-empty" }, [t("empty"), t("emptyHint")].join(" "))
                   : groups.map((bucket) => {
                       const id = bucket.key ?? "__flat";
                       const isCollapsed = collapsed.has(id);
@@ -3123,10 +3285,10 @@ window.__ModuleLoader__.load({
                           React.Fragment,
                           { key: card.key },
                           h(SessionRow, {
-                          onReference,
                             card,
                             t,
                             onContinue,
+                            onReference,
                             onOpen,
                             onDelete,
                             onToggleTree: toggleTree,
@@ -3429,6 +3591,22 @@ window.__ModuleLoader__.load({
           data === null
             ? null
             : (() => {
+                // Who a turn is attributed to. An app context turn is neither
+                // the person nor the agent — it is something a widget handed
+                // over — so it says so instead of borrowing a name.
+                const speaker = (message) =>
+                  message.role === "context"
+                    ? [
+                        t("appContext"),
+                        message.source === "visualization"
+                          ? t("appContextWidget")
+                          : message.source === "mcp_app"
+                            ? t("appContextApp")
+                            : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")
+                    : t("you");
                 const render = (message, who, key) =>
                   h(
                     "div",
@@ -3505,7 +3683,7 @@ window.__ModuleLoader__.load({
                   return h(
                     "div",
                     { key: index, className: "sh-turn-group" },
-                    turn.lead !== null && render(turn.lead, t("you"), `u${index}`),
+                    turn.lead !== null && render(turn.lead, speaker(turn.lead), `u${index}`),
                     middle.length > 0 &&
                       h(
                         "button",
@@ -3987,10 +4165,7 @@ window.__ModuleLoader__.load({
        * clicked, and closes on a click anywhere else.
        *
        * The list is the adapter's declarations — nothing here decides what an
-       * agent can do, it only asks. `chat` is offered only where an ACP server is
-       * declared, and it is the one way that opens a *second* conversation in
-       * this window — a DSH view of the agent's own session, leaving whatever is
-       * on screen alone.
+       * agent can do, it only asks.
        */
       function WayDialog() {
         const state = React.useSyncExternalStore(ways.subscribe, ways.get, ways.get);
@@ -4008,8 +4183,11 @@ window.__ModuleLoader__.load({
 
         const card = state.card;
         const label = (way) => {
-          if (way.id === "chat") return t("wayChat");
           if (way.id === "app") return t("wayApp", { label: way.label ?? "app" });
+          if (way.id === "focus") {
+            const target = way.target ?? "";
+            return target === "" ? t("wayFocusAny") : t("wayFocus", { label: target });
+          }
           return t("wayTerminal");
         };
 
@@ -4075,12 +4253,6 @@ window.__ModuleLoader__.load({
                 ),
               ),
             ),
-            // Starting a server can take minutes on a machine that has never run
-            // it — an `npx` fetch, then the agent's own profile install. Silent
-            // buttons for that long read as a hang, so say so while it happens.
-            busy && h("div", { className: "sh-sub sh-ways-busy" }, t("wayStarting")),
-            card.ways?.some((way) => way.id === "chat") &&
-              h("div", { className: "sh-sub sh-ways-note" }, t("waysChatNote")),
           ),
         );
       }
@@ -4210,26 +4382,17 @@ window.__ModuleLoader__.load({
     /**
      * The dock above the composer.
      *
-     * Two jobs, both about *this* conversation:
+     * One job: forward *this* conversation's session id and input actions to the
+     * panel, which needs them to continue a session where it is being read. It
+     * renders nothing itself — the composer below is the only input there is.
      *
-     * 1. Forward the composer's session and input actions to the panel, which
-     *    needs them to continue a session here.
-     * 2. When this conversation is backed by an ACP agent, **provide the input
-     *    for it** — because the composer cannot.
-     *
-     * The second job is the interesting one. The Host's own loop drives top-level
-     * sessions, and a session this plugin created has no driver: nothing routes
-     * the composer's submit to it. So the conversation renders natively while the
-     * typing happens here, in the same place. It looks like one composer and is
-     * honestly two — which is why the label says who is answering.
+     * Session-scoped, so the seat already holds the live composer's actions; it
+     * publishes them to a plain store only so the list and the view can reach
+     * them from elsewhere in the panel.
      */
     function Bridge(props) {
       const actions = props?.inputActions ?? null;
       const sessionId = props?.sessionId ?? null;
-      const live = React.useSyncExternalStore(chats.subscribe, chats.get, chats.get);
-      const [draft, setDraft] = React.useState("");
-      const [busy, setBusy] = React.useState(false);
-      const [error, setError] = React.useState(null);
 
       React.useEffect(() => {
         composer.set({ sessionId, inputActions: actions });
@@ -4238,198 +4401,7 @@ window.__ModuleLoader__.load({
         };
       }, [sessionId, actions]);
 
-      // A draft belongs to one conversation; carrying it into another would send
-      // the wrong words to the wrong agent.
-      React.useEffect(() => {
-        setDraft("");
-        setError(null);
-      }, [sessionId]);
-
-      const chat = sessionId === null ? undefined : live.get(sessionId);
-      if (chat === undefined) return null;
-
-      const say = async (payload) => {
-        setBusy(true);
-        setError(null);
-        try {
-          const result = await hub("chat", { action: "prompt", key: chat.key, text: payload });
-          if (result.ok !== true) setError(String(result.error ?? "failed"));
-        } catch (caught) {
-          setError(String(caught?.message ?? caught));
-        } finally {
-          setBusy(false);
-        }
-      };
-
-      const send = () => {
-        const text = draft.trim();
-        if (text === "" || busy) return;
-        setDraft("");
-        void say(text);
-      };
-
-      const stop = async () => {
-        setBusy(true);
-        try {
-          await hub("chat", { action: "stop", key: chat.key });
-          const next = new Map(chats.get());
-          next.delete(sessionId);
-          chats.set(next);
-        } finally {
-          setBusy(false);
-        }
-      };
-
-      /**
-       * The agent's open question, in the agent's own words.
-       *
-       * Its own component because it is its own concern — and because the states
-       * it holds (the question, the answer in flight, its failure) belong to the
-       * question, not to the composer beside it.
-       *
-       * Polled rather than pushed: the request arrives on the Host from the
-       * agent's own process, and this panel is the only surface that can answer
-       * it — DSH's own approval UI routes by *agent scope*, and an ACP
-       * conversation is a view session with no DSH agent behind it, so routing
-       * one there fails closed without ever asking. Polling runs only while a
-       * conversation is on screen, and a decision that arrives a moment late is a
-       * moment of waiting, not a wrong answer.
-       *
-       * The buttons come from the option **kinds** the agent sent, never from a
-       * menu invented here: an agent that offers only `reject_once` must not be
-       * shown an "allow", and one that offers `allow_always` must have it named
-       * as such. An unknown kind falls back to the agent's own label, because
-       * hiding a decision is worse than naming it oddly.
-       */
-      function AcpPermission({ chatKey, agentLabel }) {
-        const [permission, setPermission] = React.useState(null);
-        const [answering, setAnswering] = React.useState(false);
-        const [failed, setFailed] = React.useState(null);
-
-        React.useEffect(() => {
-          let current = true;
-          const poll = async () => {
-            try {
-              const result = await hub("chatPermission", { action: "list", key: chatKey });
-              if (!current) return;
-              const pending = result.ok === true ? result.pending ?? [] : [];
-              setPermission(pending.length > 0 ? pending[0] : null);
-            } catch {
-              /* A poll that fails is not news: the next one asks again. */
-            }
-          };
-          const timer = setInterval(() => void poll(), 1500);
-          void poll();
-          return () => {
-            current = false;
-            clearInterval(timer);
-          };
-        }, [chatKey]);
-
-        if (permission === null) return null;
-
-        const optionLabel = (option) => {
-          if (option.kind === "allow_once") return t("allowOnce");
-          if (option.kind === "allow_always") return t("allowAlways");
-          if (option.kind === "reject_once") return t("rejectOnce");
-          if (option.kind === "reject_always") return t("rejectAlways");
-          return option.name ?? option.optionId;
-        };
-
-        const answer = async (optionId) => {
-          if (answering) return;
-          setAnswering(true);
-          setFailed(null);
-          try {
-            const result = await hub("chatPermission", { action: "answer", id: permission.id, key: chatKey, optionId });
-            if (result.ok === true) setPermission(null);
-            else setFailed(String(result.error ?? "failed"));
-          } catch (caught) {
-            setFailed(String(caught?.message ?? caught));
-          } finally {
-            setAnswering(false);
-          }
-        };
-
-        const detail =
-          typeof permission.toolCall?.rawInput?.command === "string"
-            ? permission.toolCall.rawInput.command
-            : permission.toolCall?.title ?? "";
-
-        return h(
-          "div",
-          { className: "sh-acp-perm", role: "alertdialog", "aria-label": t("permissionTitle", { label: agentLabel }) },
-          h(
-            "div",
-            { className: "sh-acp-perm-head" },
-            h("span", { className: "sh-acp-perm-title" }, t("permissionTitle", { label: agentLabel })),
-            typeof permission.toolCall?.kind === "string" && permission.toolCall.kind !== ""
-              ? h("span", { className: "sh-acp-perm-kind" }, permission.toolCall.kind)
-              : null,
-          ),
-          detail === "" ? null : h("pre", { className: "sh-acp-perm-detail", title: detail }, detail),
-          h(
-            "div",
-            { className: "sh-acp-perm-actions" },
-            ...(permission.options ?? []).map((option) =>
-              h(
-                "button",
-                {
-                  type: "button",
-                  key: option.optionId,
-                  className: `sh-btn${String(option.kind ?? "").startsWith("allow") ? " sh-acp-perm-allow" : ""}`,
-                  disabled: answering,
-                  title: option.name ?? option.optionId,
-                  onClick: () => void answer(option.optionId),
-                },
-                optionLabel(option),
-              ),
-            ),
-          ),
-          failed === null ? null : h("div", { className: "sh-acp-perm-note sh-acp-dock-error" }, failed),
-          h("div", { className: "sh-acp-perm-note" }, t("permissionNote")),
-        );
-      }
-
-      return h(
-        React.Fragment,
-        null,
-        h(AcpPermission, { chatKey: chat.key, agentLabel: chat.agentLabel }),
-        h(
-        "div",
-        { className: "sh-acp-dock" },
-        h("span", { className: "sh-acp-dock-who", title: t("acpWhoHint", { label: chat.agentLabel }) }, chat.agentLabel),
-        chat.environment === null || chat.environment === undefined
-          ? null
-          : h("span", { className: "sh-acp-dock-where", title: t("acpWhereHint", { machine: chat.environment }) }, chat.environment),
-        h("input", {
-          className: "sh-acp-dock-input",
-          value: draft,
-          disabled: busy,
-          spellCheck: false,
-          placeholder: t("acpPlaceholder", { label: chat.agentLabel }),
-          title: t("acpInputHint"),
-          "aria-label": t("acpInputHint"),
-          onChange: (event) => setDraft(event.target.value),
-          onKeyDown: (event) => {
-            if (event.key !== "Enter") return;
-            event.preventDefault();
-            send();
-          },
-        }),
-        h(
-          "button",
-          { type: "button", className: "sh-btn", disabled: busy || draft.trim() === "", title: t("acpSend"), "aria-label": t("acpSend"), onClick: send },
-          t("acpSend"),
-        ),
-        h(
-          "button",
-          { type: "button", className: "sh-btn", disabled: busy, title: t("acpStop"), "aria-label": t("acpStop"), onClick: () => void stop() },
-          t("acpStop"),
-        ),
-        error !== null && h("span", { className: "sh-acp-dock-error", title: error }, error),
-        ),
-      );
+      return null;
     }
 
       return {
@@ -4664,6 +4636,9 @@ window.__ModuleLoader__.load({
           ),
           h("div", { className: "sh-lp-title" }, session.title),
           h(DetailLine, { label: t("detailDir"), value: session.cwd ?? "\u2014", mono: true }),
+          // Only when there is something to explain: a row with nothing that can
+          // open it says why here rather than in a toast after the click.
+          blockedMessage(session, t) !== null && h(DetailLine, { label: t("detailOpen"), value: blockedMessage(session, t) }),
           h(DetailLine, { label: t("detailUptime"), value: uptimeText }),
           // Resource cost sits with uptime: both come from the same process row.
           h(DetailLine, { label: t("detailCpu"), value: formatCpu(session.cpuPercent) }),

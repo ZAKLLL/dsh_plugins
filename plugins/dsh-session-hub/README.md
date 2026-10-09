@@ -7,7 +7,7 @@
 - **「在 cmux 继续」/「在 DSH 打开」**：优先定位 cmux 里已有的位置——cmux 正在跑这个会话就聚焦它，这个项目已有 workspace 就往那个 workspace 加一个 tab，都没有才按它自己的 resume 命令新建 workspace（远端用 `<别名>@<项目>` 命名）；DSH 会话直接在 DSH 里打开。cmux 拒绝时**不偷偷开第二个终端**，而是问一句。
 - **按项目分组、可收起**；**运行中的会话有实时绿点**，并且可以直接**停掉**它（`SIGTERM` 到那个 pid，本机与远端同一套）。
 - **配置文件**：每个 agent 自己的配置（`settings.json` / `config.toml` / `.credentials.yaml` …）就地读、就地改，本机和远端同一套。
-- **macOS 菜单栏**：面板不开也能一眼看到运行中的会话数和每个会话的 CPU / 内存；点一条会话直接弹出快速回复窗（转录 + 输入框 + 待决定的选项），并可以从菜单栏切环境。
+- **macOS 菜单栏**：面板不开也能一眼看到运行中的会话数和每个会话的 CPU / 内存；点一条会话就在图标下弹出**会话详情弹窗**（标题 / agent / 项目 / cwd / pid / 运行时长 / CPU / 内存 / 模型 / 最近活动 / 续接命令 / 在等什么），弹窗里带「在 cmux 中打开」与「跳到 <label>」两个动作；也可以从菜单栏切环境。
 
 面向的场景是：**你同时用多个 agent、跨很多项目干活，会话散落在各家的私有目录里**。这个插件负责收集与归一，至于「这个历史该怎么读、怎么接」——交给 agent 自己判断。
 
@@ -19,205 +19,37 @@
 
 > 矢量图在 [`docs/architecture.svg`](docs/architecture.svg)，可缩放、可直接改。图里刻意画出来的三件事：**唯一一条路由**、**store 缝隙**（换机器不需要动 adapter）、**契约在加载时校验**。
 
-## ACP：DSH 的聊天框是一条**视图**
+## 已移除：ACP（2026-10）
 
-**这一节是整件事的定盘星。** 会话的记录**在原始 agent 那里**——它持有历史、写自己的存储。DSH 的 `session` 只是**投影**：聊天框渲染它，它可以被丢掉再重建（`session/load` 让 agent 把历史吐回来）。
-
-**视图会话的 id 必须由我们铸，不能留给 store 去数。** `sessions.create()` 不传 id 时，store 会铸 `session-<n>`——一个**随宿主重启从 1 开始**的计数器。而 DSH 的工作区登记表（`archivedSessionIds`、session→workspace 归属）是**跨重启持久化**的。于是重启后第一条对话又拿到 `session-1`，一个登记表早就认识、甚至已经**归档**的 id：DSH 拒绝打开已归档的会话（`guardedOpen` →「归档的会话打不开」），并且当前会话一旦进归档就把主视图**清空**——屏幕上就成了新会话页（「选择一个工作区开始」）加一个点不动的输入框，旧对话和输入一起消失。DSH 自己的会话控制器铸的就是 `session-${randomUUID()}`，这里照做。
-
-这样分之后：
-
-- **没有「两份记录」问题**——DSH 从未主张自己是记录，所以不需要在两者之间取舍
-- **`ctx.sessions` 是内存存储**（官方注释：*a session published outside [the agent lifecycle] persists nothing*）**从缺陷变成设计**：视图本来就该是可丢的
-- **「谁拥有会话」这个问题消失了**，不是被回答了
+「跟这条会话对话」这一整块功能（ACP，Agent Client Protocol）已经**全部移除**。触发它的是一次真机失败（远端 `215`）：
 
 ```
-原始 agent（claude / codex / gemini / pi / opencode）   ← 会话在这里
-        ↑ ACP
-DSH 的 session 日志                                     ← 视图缓存，可丢
-DSH 的聊天框                                            ← GUI
+resume failed for session "session-613d9857-d16c-4e40-b444-bc9b7ec2dec7": RemoteError: Unknown agent preset: codex (gateway/internal)
 ```
 
-**分工因此自然定了**：`session-hub` 的清单是**持久的索引**（读存储，死会话也在）；DSH 的聊天框是**活的视图**（走 ACP，重启就没了，但能重建）。重启后 DSH 侧边栏里那条会话消失是正常的——**它还在你的面板里**。
+**为什么它这么难**：ACP 的每一环都落在**别人**手里——远端那台机器要有在 `PATH` 上的 JS 运行时（`npx`），每个 agent 要有可下载、可认证的 ACP 包装器，远端 `dsh` 还要认识那个 agent preset。任何一环缺失，都在**点击的那一刻**才变成一句 `internal` 错误。逐机器、逐 agent 的适配既贵又脆，这就是那次失败的来源。
 
-### 边界：插件**不能**成为顶层会话的驱动者（已查实）
+用户的决定，原话：
 
-这是花了力气才查清的，**别再重新调研**：
+> 「好像acp这套机制还是太难做了，适配也很难，全部移除吧，就用cmux + 自动命令resume这套吧」
+
+**替代它的是**：读 store → **在 cmux 里打开**（这个项目已有 workspace 就聚焦它，远端且还没有时才建一个名为 `<别名>@<项目>` 的）→ **自动敲入 resume 命令**。cmux 拒绝时**问一句**，而不是偷偷再开第二个终端（Terminal.app）。
+
+**菜单栏那一半也跟着换**：原来的菜单栏回复界面（转录 + 输入框 + 选项按钮）变成**会话详情弹窗**——标题、agent、项目、cwd、pid、运行时长、CPU / 内存、模型、最近活动、续接命令、在等什么（「等待输入」/「等确认」）、「正在打开…」、「打开失败：<原因>」，以及两颗按钮：「在 cmux 中打开」/「在终端里继续」（op `session-open`）和「跳到 <label>」（op `session-focus`）。
+
+**删掉的东西**：`acp.js`、`chat.js`、`view.js`、`ops/chat.js`、`tools/acp-probe.mjs`；五个 adapter 里的 `acp` 声明与配套的「这台机器起不起得动」判定；`shared.js` 的运行时检查（`runtimeCheck`）；`ssh.js` 的 `acpRemoteCommand` / `sshAcpSpawner`；每台机器的 `bin`（解释器目录）字段与探针回传的那份运行时清单；客户端整块 ACP UI（composer dock、权限弹窗、`.sh-acp-*` CSS、chat 文案）；Swift 的 `Chat*` 类型与它的弹窗视图。测试删了 `test/acp.mjs`、`test/chat.mjs`、`test/chat-op.mjs`、`test/chat-remote.mjs`、`test/fake-acp.mjs`、`test/view.mjs`。**完整实现保存在 git 历史里**：移除前的 HEAD 是 `feat: cmux 先定位已有工作区、拒绝时问人，并且能就地停掉一个会话`。
+
+**为什么这笔成本不值得再付**：对话**永远只能是插件自己拥有的一块面板**，成不了 DSH 的顶层会话。这是当时查实、别再重新调研的边界：
 
 | 事实 | 依据 |
 | --- | --- |
 | **`Agent` 接口只有 `{ readonly id }`** | `.ref/` 里的 DSH 生成类型——它没有驱动方法 |
-| **loop 独占 `AgentFactory`** | agent-loop 的 README：*It registers itself as the `AgentFactory` on `ctx.agents`*；且 `setFactory` **已注册就抛** |
-| **`agent/request` 只换配置** | 事件文档：替换 `LlmCallConfig`，且 *cannot mutate messages*——**供不了模型响应** |
-| **输入框走 `sessionController`** | 它拥有 `@Remote('prompt') prompt(SessionPromptRequest)` |
+| **loop 独占 `AgentFactory`** | 它把自己注册成 `ctx.agents` 上的 `AgentFactory`；`setFactory` **已注册就抛** |
+| **`agent/request` 只换配置** | 它只替换 `LlmConfig`，*cannot mutate messages*——**供不了模型响应** |
+| **输入框走 `sessionController`** | 它有 `@Remote('prompt') prompt(SessionPromptRequest)` |
 | **只有 subagent provider 收得到 prompt** | `subagents.registerProvider` + `@Remote('prompt')` |
 
-所以「**在主输入框打字 → 我的 ACP 会话回答**」**不是插件能做的** ✗。我先前说「(a) 技术上成立」是**错的**——那只证明了「能往会话里写事件」（渲染 ✓），没证明「能接到人的话」✗。
-
-**能做的组合**（也是唯一可组合的）：
-
-```
-显示   插件创建会话并把 ACP 事件写进去 → DSH 原生渲染        ✓ 可用
-输入   插件通过 conversation.composer.dock 渲染自己的输入框  ✓ 可用（该槽已在本插件用着）
-接收   subagents.registerProvider + @Remote('prompt')        ✓ 唯一能收到 prompt 的口子
-```
-
-也就是说：**显示用 DSH 的聊天框，输入由插件自己提供**——输入框就在输入区里，观感与原生一致 ✓ 但它由插件拥有 ✓
-
-### 两个模块，两个职责
-
-| 模块 | 做什么 | 怎么测 |
-| --- | --- | --- |
-| `acp.js` | 协议本身：起进程、JSON-RPC、v1 方法名与请求体 | 假 ACP server（`test/fake-acp.mjs`），`test/acp.mjs` 33 条 |
-| `view.js` | **把 `session/update` 折成 DSH 会话事件** | 记录器 session（鸭子类型的 `append`，但按 DSH 的规矩拒绝），41 条 |
-
-`view.js` **是纯的、不 import DSH**：宿主传真的 `Session`，测试传记录器。所以「映射」这一层——真正可能出错的那层——**不需要 DSH 在跑就能测**。
-
-**必须做对的三件事**（都有断言）：
-
-- **多个 chunk → 一条消息**。每个 chunk 一条消息会把对话塞满碎片。
-- **`surfaceOp: "append"`**。少了它事件在日志里、**在对话里看不见**。
-- **每条消息都有 `id` / `content` / `source`**——DSH 的 `MessageBase` 要求，而且**不会替外部生产者生成**。
-
-**第四条是用一次全进程崩溃换来的：`tool/result` 带 `error` 时，消息必须同时有 `message.isError === true`。** 少了它 `Session.append` **直接抛**（`validateSessionEventData`），而那个 throw 是从 socket 的 `data` 处理函数里冒出来的——在 Node 里那是**未捕获异常**，DSH 把它当致命错误：整个 Host 退出，别的对话一起陪葬。触发它只需要一次工具调用失败（真机上是 Claude Code 的一次 `./jvs.sh status` 审批被拒）。
-
-所以这一段现在有三层，每层都不假设上一层做对了：
-
-| 层 | 做什么 |
-| --- | --- |
-| `view.js` | 两个字段一起发：`failed` 一次判断，`isError` 和 `error` 同进同出 |
-| `chat.js` | 把 `view.update` 包在 try 里——渲染失败算**这条对话**的失败，带 key 打日志 |
-| `acp.js` | 兜底：`handleLine` 里任何 listener 抛错都只被 report（`onError`，默认 `console.warn`）。它跑在 socket handler 里，这里没有「让它崩一下看看」的余地 |
-
-**续一条已有会话还会踩两个坑，都是「没有那个通知」造成的：**
-
-- **`loadSession` 用的就是实时那套 converter**，所以历史上「人说的话」是以 `user_message_chunk` 回来的——而 `view.js` 只认 `agent_message_chunk` / `tool_call` / `tool_call_update`，于是**整段历史的提问全被丢掉**，只剩工具调用（真机上就是一连串 shell 命令，没有一句人话）。现在认这个种类，并且和实时路径**不重复**：实时的那句话是 `userTurn` 自己记的，agent 随后会把同一条回显回来，文本相同就跳过。
-- **replay 没有「结束」通知，也没有 turn end**。第一条回放的消息就 `startTurn()` 了，没人关它——于是 DSH 把整段历史当成一轮**正在进行**的对话（界面上就是永远停在「正在分析请求」，回放出来的内容也不结账）。所以续会话成功后由客户端补一次 `historyDone()`。注意这只对 `loadSession`（会重放）成立：`session/resume` 明确不回放 transcript，那种情况下什么都不用关。
-
-测试也补了同一个漏洞：记录器的 `append` 以前**什么都收**（docstring 却写着「pin the field shapes DSH requires」），而失败工具那条断言写成 `isError === true \|\| error !== undefined`——`\|\|` 的后半截正好是 store 拒绝的那个组合，一个「或」接受了一种会致命的状态。现在记录器按 store 的规矩拒绝、断言要求两个字段都在；把 `isError` 去掉，测试会原样打出 store 那句话。
-
-字段形状取自 `.ref/` 里提取的 DSH 生成类型（不是猜的）：`MessageBase { id, content, source }`、`TextBlock { type:'text', text }`、`ToolResultMessage { role:'tool', source:{kind:'tool',callId}, toolCallId, isError? }`。
-
-> 一个容易踩的差异：**两种事件的形状不同**——`user/message` 的事件数据**本身就是消息**，而 `assistant/message` 是 `{ turn, step, message, stream }`，消息**嵌在 `message` 里**。我第一版测试就是按同一种形状写的，被测试自己抓出来了。
-
-**未知的 update 类型被忽略而不是抛错**：协议会增长，一条新通知不该把聊天框带走。
-
-## 第三种传输：ACP
-
-前两种传输是**读它的存储**（`store.js`）和**交给它自己的工具打开**（`openPlan`）。第三种是**自己去驱动它**——ACP，Agent Client Protocol。`acp.js` 是这一层的内核。
-
-### 生态已经就绪：不需要给任何 agent 装插件
-
-官方注册表里有 **41 个 agent**，本插件管的五家**全都在**，而且都有官方分发：
-
-| agent | 怎么起 |
-| --- | --- |
-| `claude-acp` | `npx @agentclientprotocol/claude-agent-acp` |
-| `codex-acp` | `npx @agentclientprotocol/codex-acp` |
-| `gemini` | `npx @google/gemini-cli --acp`（**它自己的 CLI 加参数**） |
-| `pi-acp` | `npx pi-acp` |
-| `opencode` | binary（它自己的 release） |
-
-注册表条目只有「怎么运行」（`distribution`），**没有「往 agent 内安装」这一项**——`claude-acp` 的描述就是 *ACP wrapper for Anthropic's Claude*，作者是 Anthropic + Zed + JetBrains。所以平台侧接入即可：
-
-- `https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json` —— 机器可读的清单与安装方式
-- `.protocol-matrix/latest.json` —— 每个 agent 实测的能力（`loadSession` / `session/list` / `session/fork` / `session/resume`）
-
-> **`loadSession` 在全表 35 行里都有**，所以「在你这边继续一条已有会话」是一等公民而不是边角能力。真正的第一道坎是**认证**：35 个里 23 个在 `session/new` 时返回 `auth_required`，方式分 `terminal` / `agent` / `env_var` 三种。
-
-### 实测：入口是成立的（2026-10-05）
-
-用真 agent 跑过一遍（`tools/acp-probe.mjs`，不是测试——它联网并起真进程）。**事实如下，别再重新调研**：
-
-| 结论 | 证据 |
-| --- | --- |
-| **原生会话 id 就是 ACP 的会话 id** | `session/list` 返回的 `sessionId` 与本插件从原生存储读到的**逐字节相同**，还带 `cwd` / `title` / `updatedAt` |
-| **`session/resume(<原生 id>)，原生 id 就是存储里的目录名——实测一致` 成功** | codex-acp 返回了 models 列表而不是错误 |
-| **`codex-acp` 不需要显式认证** | 它声明了 `api-key` / `chat-gpt`，但 `session/new`、`session/load`、`prompt` **直接可用**——复用了机器上已有的 codex 登录 |
-| **`pi-acp` 需要认证**，且**不报错而是不回应** | 它声明 `pi_terminal_login`（type `terminal`），然后 `session/new` / `session/load` **永远不回复** |
-| **scoped 包必须写成 `--package=<pkg> <bin>`** | 裸形式（`npx -y @scope/pkg`）以 `sh: codex-acp: command not found` 结束 |
-| **流式是真的** | 一次 prompt 收到 8 条 `agent_message_chunk`（`"PRO"` `"BE"` `"-"` `"OK"` 这样切开的） |
-
-**第 4 条直接改变了内核**：请求如果不设期限，遇到「不回应」的 agent 就**永远挂着**——而那正是人看到的「卡住」。所以 `acp.js` 每个请求都有 deadline，并且测试里有一条「永不回答的请求必须 reject」。
-
-**但一次 turn 不是一次握手**：agent 真干活要几分钟，其中一部分时间是在**等人**——权限请求是人在面板上答的。用握手那个 30 秒去卡 prompt，就是「人还在读问题，对话先死了」。所以 prompt 有自己的期限（30 分钟），两条时钟分开，各有一条断言钉住（这个 bug 是权限面板自己做出来才暴露的：它允许人想 5 分钟，比握手期限长）。
-
-**第 6 条证明了 `view.js` 里那个决定**：8 个 chunk 必须合成**一条**消息，否则对话里会是 8 个碎片。
-
-`session/list` 本身也是个发现：**支持它的 agent 能自己列出会话**（带标题与 cwd），这和扫存储是两条路——历史会话只有存储里有，而 agent 自己列出的更权威。目前的选择是**扫存储当索引，ACP 负责驱动**。
-
-### 说 v1，不说 v2
-
-官方 `schema/v1/meta.json` 与 `schema/v2/meta.json` 是**方法名映射表**，而两个版本有实质差异：
-
-| | v1 | v2 |
-| --- | --- | --- |
-| 继续已有会话 | `session/load` | **`session/resume`**（没有 `load`） |
-| 登录 | `authenticate` | `auth/login` |
-
-**选 v1**，因为已发布的适配器今天就是说 v1（能力矩阵报的是 `loadSession` 这个名字）。
-
-`acp.js` 里的方法名与请求体**逐条来自** `meta.json` 与 `schema.json`，不是凭记忆写的：
-
-```
-InitializeRequest    protocolVersion* · clientCapabilities · clientInfo
-NewSessionRequest    cwd* · mcpServers*
-LoadSessionRequest   sessionId* · cwd* · mcpServers*
-PromptRequest        sessionId* · prompt*
-SessionNotification  sessionId* · update*
-```
-
-### 内核里刻意的两个决定
-
-**① 没有应答者的权限请求 → `cancelled`，绝不默认放行。** 这是全文件唯一的安全断言：默认 `allow` 会把 agent 与这台机器之间**唯一站着的东西**拿掉。
-
-**② 不认识的 agent→client 请求必须**回一个错误。JSON-RPC 请求没有回复，agent 会**永远等下去**，而人看到的是「卡住了」。
-
-`spawnChild` 与 `askPermission` 都是**注入的**，不 import 全局：内核不知道 agent 起在哪台机器上，也不知道问题问到哪个界面上。测试因此可以给假的——**不联网、不起真 agent、不起 ssh**。
-
-### agent 起在会话那一侧：远端就是一条 ssh 管道
-
-一条会话的 workspace、它的登录、它自己的记录都在**那台机器上**，所以驱动它的 ACP server 也必须在那边起，否则 agent 会在这个工作区不存在的地方干活。本机 → 本地 spawn；远端 → `ssh -T <alias> 'exec "$SHELL" -lc "cd <cwd> && exec <server>"'`（`ssh.js` 的 `sshAcpSpawner`，`-T` 明确不要 tty，`BatchMode=yes` 绝不弹密码，复用同一条 ControlMaster 多路复用）。
-
-**只过 stdio**：本地不设 `cwd`（远端路径在本机不存在），`env` 只是透传。
-
-`test/ssh.mjs` 钉那串词怎么拼（含空格与引号的地狱路径、五个敌意 payload 真的交给 `/bin/sh` 跑一遍验往返，以及 `dsh acp` 那串词逐字到达）；`test/chat-remote.mjs` 把假 `ssh` 放到 `PATH` 上——远端命令在本机执行——断言**发过去的正是那串词**、server 真的起来了、以及**它问的权限问题回到了这台机器的面板上**。
-
-### DSH 自己也有一条：`npx @deepseek-ai/dsh@<版本> acp`
-
-五家里原来只有 DSH **没有** ACP 声明，理由是「DSH agent 就是这个进程，另起一个进程接不到它」——这话仍然对，但**远端**的处境不一样：那边没有 DSH 窗口可以交回去，只读存储是这个面板唯一能做的事，所以「另起一个 DSH 去续那条会话」是**唯一**能真正干活的路。现在声明成：
-
-```js
-acp: {
-  command: "sh",
-  args: ["-c", "<探测 import.meta.main> || <报错退出 127>; exec npx -y --package=@deepseek-ai/dsh@0.2.0-rc.2 dsh acp"],
-  coldStartMs: 10 * 60 * 1000,
-}
-```
-
-六点必须是清楚的：
-
-- **它是 DSH 的 `acp` profile**（`@deepseek-ai/dsh-acp-app` + `dsh-base`），官方文档自称 *automation-only*，并且「省略交互式 UI」——`stdout` 整条留给 ACP。版本**钉死**，因为它续写的是那个版本的存储格式。
-- **它是第二个 DSH 进程，不是活着的那条 agent**。它按 session id 从存储续（`session/load(<原生 id>)`），拿到的是**记录**，不是正在跑的那一轮；而且**不重放 transcript**（官方限制里写明），所以视图刚开始是空的，说一句话它才开口。本机仍然优先用 DSH 窗口。
-- **它只认 `session/resume`，不认 `session/load`**：实测它的 `initialize` 回的是 `sessionCapabilities: {close, list, resume}`，`session/load` 直接 `Method not found`。所以「怎么续一条已有会话」是**能力问题**，不是偏好：`loadSession: true` 才用 `load`，只有 `sessionCapabilities.resume` 就用 `resume`，两者都没有就**明说做不到**（而不是偷偷新开一条）。`resume` 的应答里**没有 transcript**，视图因此一开始是空的。
-- **同一个会话不能有两个写者**。那台机器上的 DSH 正开着这条会话时，`resume` 会回 `Internal error — session "…" is already owned by an active write handle`（实测：envy13 上跑着 `dsh web`，它手里的会话全都被这样挡回来）。这是对的，也是必须让人看见的——所以 JSON-RPC 错误里的 `data.details` 现在会拼进面板显示的那句话里，否则只有一句没法下手的 `Internal error`。
-- **它要有自己能看见的模型凭据**。凭据查找顺序是「启动环境 → 存储文件 → 项目 `.env` → `$DSH_HOME/.env`」（`dsh-credentials-local` 的文档），而远端启动走的是 `exec "$SHELL" -lc`——**login 但非交互**，所以 `.zshrc` 里 export 的 key 它看不到（要放 `.zshenv`/`.zprofile`）。实测 envy13 上 `~/.dsh/.credentials.yaml` 里只有 `client-connection/browser-session` 与 `SELFBMC_API_KEY`，没有 `DEEPSEEK_API_KEY`，于是那一轮回了 `no API key for provider route "deepseek-official"`。
-- **第一次点会慢，而且是分钟级**：`npx` 要先把 DSH 拉下来（**实测 4m39s**，冷 npm cache），`dsh acp` 还要用 pnpm 在 `~/.dsh/profiles/acp` 里装 profile。装好之后同一台机器上握手到 `session/resume` 只要 **2.7 s**（envy13 实测）。所以 `initialize` 有自己的时钟，握手之后的请求仍是严格的 30 s——**冷启动不是卡住**，两者不能用同一个 deadline 判。这个时钟是**声明自己的**（`acp.coldStartMs`）：其它四家是薄壳、几秒就位，默认 180 s；DSH 声明 10 分钟。等待期间打开方式面板上有一行「正在启动 agent……那台机器上第一次跑可能要几分钟」，否则几秒钟后它就只是一个禁用按钮，看着像坏了。
-- **DSH 的 CLI 需要 `import.meta.main`，而它在旧 Node 上是「静默消失」**：`dsh` 的入口是 `if (import.meta.main) await runCli()`，Node 22.16 里这个值是 `undefined` → **退出码 0、一个字都不打印**。从这一侧看，它和「agent 卡住了」完全一样。所以声明外面套了一层**特性探测**（不是猜版本号：直接问运行时），探测不过就用 `exit 127` 报出实际版本——本机 homebrew 的 `node@22.16.0` 就是这样被挡住的，envy13 的 `v25.6.1` 直接过。DSH 桌面版自己带的是 Node 24.18.1（Electron 的 `ELECTRON_RUN_AS_NODE`），所以**应用里**的 DSH 从来不受影响。
-
-顺带把「起不来」的原因也带回来了：进程退出时，请求的报错会附上远侧 **stderr 的第一行**（`the agent exited (127 — dsh acp needs a Node with import.meta.main …: found v22.16.0) during initialize`）。原先只有 `exited (127)`，人拿着它没法做事。
-
-### 一个被真机抓出来的协议 bug：`initialize` 从来没发过
-
-`openAcpChat` 里原来直接 `session/load` 或 `session/new`——**握手一次都没发过**。它一直没暴露，是因为假 server 和「支持 `session/load` 的适配器」都容忍这件事；直到 DSH 自己那台服务器接上来，才同时暴露两件事：**能力要先握手才知道**（它只声明 `resume`），而握手正是协议要求的第一件事。现在 `acp.js` 里是 `ensureInitialized()`：发一次、记住答案、并把 `agentCapabilities` 留在 `acp.capabilities` 上；失败不缓存（重试要重新问，不能永远回同一个拒绝）。`test/fake-acp.mjs --one-initialize` 会在第二次握手时故意报错，所以「多发一次」是测试里会挂的。
-
-### 权限问在面板上，不问 DSH 的审批服务
-
-DSH 自己的审批 UI 是**按 agent scope 路由**的：它拿 `ctx.sessions.scopeOf(owner)` 找到那个 DSH agent，再走 waterfall。而 ACP 会话是一条**视图**，背后没有 DSH agent——路由过去只会 fail closed，人根本收不到问题。所以 `session/request_permission` 由本插件自己接到面板上：
-
-- 选项按钮**照着 agent 给的 option kind 生成**（`allow_once` / `allow_always` / `reject_once` / `reject_always`），不自己发明一套菜单；不认识的 kind 回落到 agent 自己的 label
-- 不回答就是**拒绝一次**，5 分钟过期也按拒绝（`PERMISSION_TTL_MS`）
-- 队列在宿主侧、按会话 key 分桶，答别人的问题会被拒（`that decision belongs to another conversation`）
+所以「在主输入框里打字 → 我的会话回答」**从第一天起就不是插件能做的事** ✗，能做的只有「插件自己拥有一个输入框，把事件写进一个可丢的视图」——而维护这块私有面板要付出的正是上面全部代价。
 
 ## 架构：op 也是一个契约
 
@@ -338,7 +170,7 @@ config:
 
 | 来源 | 是什么 | 能做的事 |
 | --- | --- | --- |
-| 来自 `~/.ssh/config` | 你这台机器的 ssh 已经认识的别名，带 HostName / User / Port | 启用 / 停用 / 测试 / 编辑显示名与远端 home |
+| 来自 `~/.ssh/config` | 你这台机器的 ssh 已经认识的别名，带 HostName / User / Port | 启用 / 停用 / 测试 / 编辑显示名、远端 home |
 | 由其他插件发布 | 另一个插件 `ctx.provide("remoteHosts")` 交过来的机器（兼容路径） | 同上 |
 | 在这里添加 | 面板自己记的（`~/.dsh/session-hub/environment.json`） | 同上，外加「忘记」 |
 | 来自插件配置 | `cordis.patch.yml` 里的 `environments` | 同上 |
@@ -459,6 +291,12 @@ adapter 只说**用什么命令续接它的方言**；「打开」这个动作�
 | 桌面深链 | 走 adapter 的 `openPlan` | **跳过** —— 那是「跑在**这里**的 app」，把远端 session id 喂给本地深链只会打开错的、或者什么都不打开 |
 | DSH 会话 | 交给本机的工作区注册表 | **拒绝**，并说明它属于对面那台机器自己的 DSH |
 | cmux 拒绝时 | 弹提示：输进窗口的终端 tab / Terminal.app | 同左（tab 那一项只在远端有意义，本机没有可用的远端命令） |
+
+**行上摆哪些方式，是宿主算完之后由客户端说的**，三种情形都有测试钉住：
+
+- **恰好一种**：不再问「选哪个」——直接走那一种。问一次只是挡路，而且会落到宿主的默认计划上（只能交给 DSH 窗口的行不该回「终端里起不来」）。
+- **一种都没有**：宿主送的是**事实** `blocked: {clientOwned, remote}`，话由客户端说（宿主没有语言）。行上的 tooltip 因此能写明为什么，点下去**就地解释、一个 op 都不发**——一次往返换来一个「不」正是要取代的死胡同。
+- **多种**：才弹「打开方式」浮层，每一项带 tooltip，位置贴着被点的那个按钮。`test/render.mjs` 三种都覆盖（含「一个 op 都没发」那条）。
 
 两件事必须发生在对面，而且都曾经是「照直觉写就会错」的坑：
 
@@ -642,6 +480,7 @@ configFiles: () => [
 - **Codex 的真实提问在 61KB 之后**。开头是 `session_meta` 与 `base_instructions`，所以读取要按需增长，而不是固定读一块。
 - **agent 会把注入内容写成 user 消息**，而它们会被当成会话标题。实测抓到：Codex 的 `# AGENTS.md instructions`、`<environment_context>`、`<codex_internal_context>`、`<codex_delegation>`、`## Referenced chats`、`## Code review guidelines`；Claude 的 `<bizContext>`、`<local-command-caveat>`、`<teammate-message>`、`## Context Usage`。这些既不能当标题，也不该淹掉 transcript。通用规则是「以带 `-`/`_` 的尖括号标签开头」，因此用户粘贴 `<div>` 仍算他自己的话。
 - **Gemini 的消息列表在文件末尾**（最后一条 `$set.messages`），但中间还夹着逐条追加的消息对象，前缀读取和完整读取要走不同的取法。
+- **Codex 的交互组件不是「说话」而是工具调用**。组件状态与 MCP app 的消息都走合成的 `untrusted_input`（payload 在输出那一半），所以按 `role: "user"/"assistant"` 过滤会把它们全丢掉——表现是模型「凭空知道」用户选了什么。现在转成 `## App context · <source> · <时间>` 这一轮，见「阅读一条会话」。
 - **有些会话根本没有人类回合**（委派/自动化跑起来的）。标题退回**第一条助手回复**，比 `(untitled)` 有用得多——本机 `(untitled)` 从 67 个降到 7 个。
 
 ### 两条读取路径
@@ -704,14 +543,18 @@ CLI 定位是 **PATH 优先**，再依次退回 `/usr/local/bin/code`、`/opt/ho
 
 ## 引用到会话
 
-会话行右侧的 **@** 把这条会话插进当前输入框：
+会话行右侧的 **@**，以及**把这一行拖进输入框**，是同一个载荷：adapter 给的**原始存储路径**写成 DSH 的 `@` 引用，后面跟上「读原始会话文件、判断进行到哪一步、在这里继续推进」这句 prompt。宿主侧由 `handoff` op 回答（`sessionFile` 契约，见「结构」一节）。
 
-| 情况 | 插进去的是什么 |
+| 情况 | 路径指到哪 |
 | --- | --- |
-| **DSH 会话** | 走 DSH 原生的 mention 服务（`sessionReferenceResolver`，签名已核实），是**真正的会话引用**，不是一段文本 |
-| 其余 agent | 按 DSH 自己的 mention 语法（`formatFileMention`，逐字符对齐）补一个 `@<原始会话文件路径>` |
+| **DSH 会话** | 那条会话**自己的存储目录**（`~/.dsh/sessions/<slug>/<id>/`，帧不是单个文件） |
+| 其余 agent | 它自己写的那个文件（claude / codex / gemini / pi 的 jsonl，opencode 的库） |
 
-**能拿到原始会话文件就给文件**——那是 adapter 的 `sessionFile` 契约（见「结构」一节），拿不到就退化成文字，并在返回值里说明是哪一种（`kind` 为 `mention` / `file` / `none`）。
+**为什么不是把转录当附件拖过去**：浏览器给合成 `File` 的路径永远是空的，所以拖进去只会在草稿里留下一张**只有文件名**的 chip，agent 拿到的是二手导出而不是原始 store。现在走的是**原文件引用**——agent 直接去原始文件系统读那个会话，方言、tool call、时间戳都还在。宿主不再为拖动落一份 markdown（`continue` 那条路仍然会落，那是「续接」按钮自己的行为）。
+
+拿不到可表示的路径时返回 `kind: "none"` 并说明原因，不静默失败。
+
+> 早先 DSH 会话走的是 `sessionReferenceResolver` 的原生 mention。插件只拿得到 `insertText`（纯文本插入），拿不到 chip 那套 API，于是插进去的是 `@[label](dsh-session:…)` 这样一段**纯文本**：看得见、点不动，路径也没进 prompt。现在 DSH 和其余 agent 一样引用原始存储。
 
 ---
 
@@ -796,6 +639,37 @@ Codex 的索引是**先写临时文件再 rename** 重写的，写到一半被�
 远端是**同一套 op**：`kill` 通过 `host().exec()` 走那条 ssh，杀的是**对面**的 pid。这就是为什么 `kill` 和删除一样，必须由宿主执行而不是客户端——客户端手上只有一个它看不见的进程号。
 
 `test/kill.mjs` 把假 agent（一个真进程）杀掉并等它退出，同时验证两条拒绝路径：key 认不出来、以及**没在跑就不许杀**——拒绝时那个进程必须还活着（这是「拒绝」和「手滑」的区别）。
+
+### 正在跑的会话：`跳到它的窗口`（而不是再开一份）
+
+「正在跑的会话还能不能从面板接管」——这条在真机上追下去，答案是**看谁占着它**，而且第一手证据是从进程表里读出来的：
+
+```
+35169  /Applications/ChatGPT.app/…/CodexCLI.app/…/codex app-server --listen stdio://
+       父进程：ChatGPT.app/Contents/Resources/cua_node/bin/node_repl
+```
+
+那条 codex 会话是 **ChatGPT.app 内置的 Codex** 在跑，它的传输是一条 `stdio` 管道，归 ChatGPT.app 所有。没有窗口可以输入，也没有 socket 可以连——所以 codex 回的是它自己的原话：`This Codex session is in use by another Codex client (the Codex app, the CLI or an IDE extension). Close the session there or quit that client`。**这不是插件没做到，是对方的设计**：第二个写入者被拒绝。任何「绕过锁」的做法都等于把两方写进同一份 jsonl。
+
+能做而且有用的是**回到那个已经有这条会话的窗口**。所以会话的实时状态里多了一个 `jump`，**先问清楚去哪，再让你点**：按钮上的字是目的地（`跳到 ChatGPT`、`跳到 work_tree_dev`），不是一个点了才知道的「跳转」。两个答案，按精确度排：
+
+| 判据 | 去哪 | 说明 |
+| --- | --- | --- |
+| cmux 自己的 session 记录 | `cmux select-workspace --workspace <id>` | **按 pid 或按 `<agent>:<sessionId>` 匹配**。按 pid 匹配的是「不是 cmux 的 hook 起的、但确实跑在它某个 tab 里」那种；按 session id 匹配的是 cmux 自己的声明 |
+| 进程的宿主 app bundle | `open -a <App>` | 沿 `ps -eo pid=,ppid=,args=` 往上走，第一个落在 `.app/` 里的路径就是它。**最外层赢**：`ChatGPT.app/…/CodexCLI.app/…` 是 ChatGPT.app 的窗口，那才是该切到前面的那个 |
+
+两个细节是刻意的，而且都有测试盯着：
+
+- **`pid` 只在同一台机器上有意义。** 所以「按 pid 匹配 cmux 记录」只在本机做；远端会话只能按 `<agent>:<sessionId>` 匹配（那是 cmux 自己对「这条会话的窗口在哪」的声明），远端进程的家族树**根本不会被问**——拿对面的 pid 去比本机的 cmux 记录，会把一个毫不相干的 tab 切到前面。`test/focus.mjs` 用一个只对家族树抛错的假远端把这条钉住。
+- **跳转什么都不启动。** 没有终端、没有 resume：给一条活着的会话再起一份，是这件事唯一不能有的结果（要么抢同一个 store，要么把对话悄悄分叉）。所以 `session-focus` 在无处可去时返回 `focus-unavailable` + 一句原因，**而且一个命令都没跑**——这正是「拒绝」和「顺手开了个终端」的区别，`test/focus.mjs` 直接断言那个假 `open` 的日志是空的。
+
+面板的「打开方式」里 `focus` 排在第一（已经在某个地方跑着的东西，第一动作是回去）；菜单栏弹窗里它就是那一行按钮，**而且和「打开」互斥——有「跳到 …」时不摆「打开」**：跳得过去说明窗口就在那儿，旁边再给一个「打开」等于提供「给活着的会话起第二份」，而这是所有 agent 都会拒绝、这个插件在别处也一律拒绝的结果。反过来，一条**没有跳转目的地**的会话（跑在 cmux 之外的终端里、或者根本没在跑）就只剩「打开」这一条路，那里它必须是可点的——包括上一次打开失败之后，重试要能点。
+
+没有跳转目的地时，那一行换成**「在 cmux 中打开」**（这台机器没有 cmux 时字面换成「在终端里继续」），发的是菜单栏那个 `session-open`，和面板同一条阶梯：cmux 里已经有这个项目的工作区就切过去，没有就开一个并续接。**字面跟着机器，不跟着愿望**：有没有 cmux 是宿主告诉它的（`preview.cmux`），在一台没有 cmux 的机器上写「在 cmux 中打开」就是按钮在说谎。
+
+能开出哪些行也是宿主说的（`preview.sessions[].canOpen`）：菜单栏没有自己的终端 tab、也不能把会话交给 DSH 窗口，需要这两件事的行（例如 DSH 会话本身、没有 cmux 的远端会话）在弹窗里就没有这颗按钮——**一个完不成的按钮比没有按钮更糟**，因为人得靠猜才知道是哪种。
+
+打开窗口这个命令**也不占命令通道**（`session-open` 是 fire-and-forget）：cmux 要启动时最多等 15 秒，让下一次点击排队等着，读起来和「菜单卡死了」一模一样——这与菜单栏那条「一个卡住的 op 不该让菜单停止读命令」是同一个教训，小一号。
 
 ---
 
@@ -901,20 +775,20 @@ Codex 的索引是**先写临时文件再 rename** 重写的，写到一半被�
 
 ## macOS 菜单栏：面板不开也知道谁在跑
 
-面板要开着才看得到。菜单栏这一半是给「不盯着 DSH」用的：状态项上就是**运行中会话数**（有会话在等审批时图标换成 ⚠），下拉是**同一份实时数据**——每条会话的 agent、项目、CPU、内存、运行时长、待审批，末尾是环境切换。**点一条会话就弹出快速回复窗**：转录、输入框、以及 agent 正在等的那几个选项，都在里面；等审批的会话还会先出现在菜单顶部，一眼就能答。
+面板要开着才看得到。菜单栏这一半是给「不盯着 DSH」用的：状态项上就是**运行中会话数**（有会话在等输入或等确认时图标换成 ⚠），下拉是**同一份实时数据**——每条会话的 agent、项目、CPU、内存、运行时长、在等什么，末尾是环境切换。**点一条会话就在图标下弹出会话详情弹窗**：这个会话的全部事实（cwd、pid、模型、最近活动、续接命令……）和两个动作，都在里面；在等的会话还会先出现在菜单顶部，一眼就能看到。
 
 ```
 Host 插件 (menubar.js)                         原生助手 (Swift)
   dispatch({op:"preview"})           ──写──▶   state.json   ──读──▶  NSStatusItem
-  dispatch({op:"chat", action:"read"})          （转录 + 待决定 + 会话清单）
-  dispatch({op:"chat", …})           ◀──写──   command.json ◀──写──  菜单项 / 回复窗
-  dispatch({op:"environment"})       ◀──写──   command.json ◀──写──  环境单选
+  dispatch({op:"environment"})       ◀──写──   command.json ◀──写──  环境单选 / 立即刷新
+  dispatch({op:"session-open"})      ◀──写──   command.json ◀──写──  弹窗「在 cmux 中打开」
+  dispatch({op:"session-focus"})     ◀──写──   command.json ◀──写──  弹窗「跳到 <label>」
 ```
 
 四个刻意决定：
 
 - **数据只有一个来源**。菜单栏调用的就是面板每 2 秒调的那个 `preview` op，所以两边不可能对「谁在跑」给出不同答案，也不会出现第二套扫描逻辑慢慢和第一套漂移。
-- **回复走的就是 ACP 那套 op**（下一节展开）：`chat open/prompt/stop` 和 `chatPermission answer`，和面板里点「在这个窗口里对话」是同一批调用、同一条状态机。
+- **两个动作走的就是面板那两个 op**（下一节展开）：`session-open`（在 cmux 中打开 / 在终端里继续）和 `session-focus`（跳到 `<label>`），和面板里点的是同一批调用、同一条阶梯。命令通道**只认这四个**：`refresh` / `environment` / `session-focus` / `session-open`——任何 `chat-*` 都会被当成未知命令拒掉。
 - **切环境走的是 `environment` op**。和面板里点一下完全同一条路径：会被持久化、会走同一个探针、连不上会照样报错。菜单栏不是一个旁路。
 - **原生那半不认识 agent**。它只会画一份 JSON、写一行 JSON；所有知识留在 Node 里，所以能靠断言验证，而不是靠肉眼看菜单。
 
@@ -930,8 +804,7 @@ Host 插件 (menubar.js)                         原生助手 (Swift)
   config:
     menubar:
       enabled: true
-      # stateIntervalMs: 2000    # 空转时的快照频率，下限 500ms、上限 60s
-      # chatIntervalMs: 800      # 有对话开着时的快照频率（这是你在等的那个数）
+      # stateIntervalMs: 2000    # 快照频率，下限 500ms、上限 60s
       # commandIntervalMs: 500   # 读命令文件的频率，下限 100ms、上限 10s
 ```
 
@@ -947,46 +820,45 @@ Host 插件 (menubar.js)                         原生助手 (Swift)
 
 | 位置 | 内容 |
 | --- | --- |
-| 状态项 | 运行中的会话数；有会话（或某个对话）在等人决定时图标换成 ⚠ |
+| 状态项 | 运行中的会话数；有会话在等输入或等确认时图标换成 ⚠ |
 | 表头 | `运行中 N · 当前环境`，第二行是快照时间——用来判断菜单是不是冻住了 |
-| **待处理**（置顶） | 每个等待中的决定一行：`⚠ 工具名`，子菜单里是 **agent 自己给的那几个选项**，外加「打开对话…」 |
-| 每条会话 | 第一行标题（待审批前缀 ⚠），第二行 `agent · 项目 · CPU · 内存 · 运行时长 · 对话中/回答中…/等你决定 · 等确认 xxx`；**点一下就是回复窗** |
-| 不能回复的 agent | 没有 ACP server 的（比如 DSH 自己）不假装能回：仍然是「复制续接命令 / 复制工作目录 / PID」子菜单 |
-| 对话（会话已结束） | 会话行没了但 agent 还在跑的对话，仍然列出来，否则一个活着的对话会凭空消失 |
+| **在等**（置顶） | 每个还没回答的会话一行：`⚠ 工具名`；点一下就是这个会话的详情弹窗——**菜单栏不代答**，问题得到它自己的窗口里回答 |
+| 每条会话 | 第一行标题（在等的前缀 ⚠），第二行 `agent · 项目 · CPU · 内存 · 运行时长 · 等待输入/等确认`；**点一下就是详情弹窗** |
 | 环境 | 单选列表，当前环境打勾；点一下等价于面板里切一次 |
 | 底部 | 立即刷新 / 打开 DSH / 退出菜单栏 |
 
 > 环境不可达时，菜单**不会**显示成「0 个会话」：表头下面直接写「当前环境不可用」和原因。这是这个插件到处都在守的同一条规矩——**坏了就是坏了，绝不画成空的**。
 
-### 快速回复窗：复用 ACP，而不是重做一遍
+### 会话详情弹窗：一个会话的详情 + 两个动作
 
-点一条会话弹出来的小窗（`NSPanel`，置顶、可缩放）里是：会话标题、当前状态（`等你决定 / 正在回答… / 对话中 · agent · 机器`）、转录、待决定的按钮行、输入框（回车发送）、以及「停止 / 复制续接命令 / 复制目录 / 打开 DSH」。它调的 op 和面板里那条「在这个窗口里对话」**完全是同一批**：
+点一条会话弹出来的是**贴着菜单栏图标的弹窗（`NSPopover`, `.transient`）**：标题，以及 agent、项目、cwd、pid、运行时长、CPU / 内存、模型、最近活动、续接命令、在等什么（「等待输入」/「等确认」）。打开过程写「正在打开…」，失败写「打开失败：<原因>」。它不弹终端、不自己起 agent。点别处/按 Esc 就消失，没有标题栏、没有关闭按钮、不会在屏幕上多留一个要找要拖的窗口——这是它从 `NSPanel` 改过来的原因。
 
-| 窗口里的动作 | op | 为什么不是新接口 |
+两个动作，都走面板那两个 op：
+
+| 弹窗里的动作 | op | 做什么 |
 | --- | --- | --- |
-| 点一条会话来回复 | `chat {action:"open", key}` | 和面板选中「chat」这一方式同一个入口；一个 key 只有一条对话，两边打开的是同一条 |
-| 输入框发送 | `chat {action:"prompt", key, text}` | 同一台状态机：人的话先进视图，再作为一轮发给 agent |
-| 停止 | `chat {action:"stop", key}` | 同样会取消这条对话排队中的决定（挂着的问题跟着对话一起结束） |
-| 选项按钮 | `chatPermission {action:"answer", key, id, optionId}` | **选项是 agent 给的，窗口只负责原样送回去**，不发明「允许」 |
-| 转录 | `chat {action:"read", key?}` | 见下 |
+| **在 cmux 中打开**（这台机器没有 cmux 时字面就是**在终端里继续**） | `session-open` | 和面板同一条阶梯：这个项目已有 cmux workspace 就聚焦它、加一个 tab 跑 resume；没有才新建（远端用 `<别名>@<项目>` 命名）；cmux 拒绝就回一个问题，**不偷偷开第二个终端** |
+| **跳到 <label>** | `session-focus` | 按钮上的字就是目的地（`跳到 ChatGPT`、`跳到 work_tree_dev`），不是一个点了才知道的「跳转」；会话在跑、且有窗口可去时才出现 |
 
-**转录是折出来的，不是另存一份。** `read` 读的是那条对话 **自己那个 DSH 视图会话的事件日志**（`user/message` / `assistant/message` / `tool/call`），折成十来行纯文本。视图就是面板渲染的那一个，所以菜单栏和面板不可能对「聊到哪了」给出不同答案——这也正是当初把 ACP 会话做成「视图」而不是「第二份记录」的原因。推理块被丢掉（面板默认也是折起来的），工具调用各占一行，因为「它现在在干什么」是这个问题的大半。
+**一个已经跑着的会话只给「跳」，不给「开」**：跳得过去说明窗口就在那儿，旁边再放一个「打开」等于提供「给活着的会话起第二份」——这正是这个插件在别处一律拒绝的结果。所以这两颗按钮不会同时出现。哪些行开得出来也是宿主说的（`preview.sessions[].canOpen`）：需要菜单栏没有的那个终端 tab、或者要把会话交回 DSH 窗口的行，就没有「打开」这颗——**一个完不成的按钮比没有按钮更糟**，因为人得靠猜才知道是哪种。
 
-窗口按快照重画，而快照的频率是**跟着状态变的**：没有对话时 2 秒一次（一行数字不需要更快），有对话开着时 800ms（这是你在等的那个数）。所以开着回复窗的代价是「面板开着实时页」的代价，关了就没有。
+失败的原因是**整句话**，而且标题写的是**哪条会话**：状态行最多四行、并带 tooltip 放全文，而不是把原因压成一行 `… in use by ano…`，等于什么都没说。
 
-**慢的打开不是坏掉的打开。** 一个 agent 的 ACP server 第一次要用 `npx` 把它和整棵依赖树拉下来（实测几百 MB，真的好几分钟）。这期间窗口只能说真话：`正在打开对话… 已 48s（首次要下载 agent 服务器，可能几分钟）`；失败则带着 agent server 自己的原因出现（`打开失败：npx exited with code 1`），菜单里那一行也标「打开失败」，窗口给一颗「重试」——同一行重复点不会起第二个 agent。
+（多行这件事是**离屏量出来的**，不是猜的：`NSTextField` 上 `lineBreakMode = .byTruncatingTail` 就是**一行**——同一段文字 intrinsic 高度 14pt；真正的「换行 + 末行省略」是 cell 自己的 `wraps` / `truncatesLastVisibleLine`，同一段文字是 42pt 三行。而设 `wraps` 会把 `lineBreakMode` 重置掉，所以代码里干脆不设它。）
 
-启动**不占命令通道**：`chat-open` 是 fire-and-forget，结果由下一份快照告诉窗口，所以下载期间你在菜单里切环境、答别的决定，一个都不会被卡住。这条是踩出来的：第一版把它和别的命令一样串行 `await`，一次慢启动之后菜单再也读不进任何命令——表现和菜单整个坏掉一模一样，而它其实只是在一个 click 上等 `npx`。别的命令仍然有 30s 上限，理由相同：一个卡住的 op 不该让菜单停止读命令。
+**慢的打开不是坏掉的打开**：cmux 要启动时最多等 15 秒，这期间弹窗只说真话（`正在打开…`），结果由下一份快照告诉它。`session-open` 是 fire-and-forget，**不占命令通道**，所以你在菜单里切环境、点别的会话，一个都不会被卡住。这条是踩出来的：第一版把它和别的命令一样串行 `await`，一次慢启动之后菜单再也读不进任何命令——表现和菜单整个坏掉一模一样。别的命令仍然有 30s 上限，理由相同：一个卡住的 op 不该让菜单停止读命令。
 
-> 一个诚实的边界：窗口里的「打开 DSH」只能把 DSH 激活到前台，**不能替你跳到那条对话**——菜单栏助手没有和 DSH 前端通话的通道。那条对话一直在 DSH 的会话列表里（标题和 agent 都在），但它得你自己点。
+弹窗按快照重画，快照每 2 秒一次——一行数字不需要更快。
 
 ### 测的是什么
 
-`node test/menubar.mjs` 两边都测。Node 这边用假的 dispatcher 和假的 spawner 跑完整循环：发布、切环境、刷新、打开对话、发一轮、答一个决定、过期命令被消费而不是被反复重读、有对话时轮询确实变快、**一次永不回答的 `chat-open` 不会挡住紧接着的环境切换**（就是上面那条回归）、重复点击只起一个 agent、失败的启动带原因进快照并在成功后被清掉、dispose 真的杀掉助手并停掉轮询。`ops/chat.js` 的 `chatTranscript` 和 `read` 在 `test/chat-op.mjs` 里断言（折对了没有、没开的 key 是「没有」而不是报错）。
+`node test/menubar.mjs` 两边都测。Node 这边用假的 dispatcher 和假的 spawner 跑完整循环：发布、切环境、刷新、`session-open` / `session-focus` 两个 op 被写成命令、过期命令被消费而不是被反复重读、**一次永不回答的命令不会挡住紧接着的环境切换**（就是上面那条回归）、dispose 真的杀掉助手并停掉轮询。
 
-Swift 那边**真的编译、真的运行**，而且跑两遍：
-- `--dump` 把它会画出来的菜单打印成文本——状态项图标、表头、两行会话、`CANCHAT`、待决定块（含 agent 原文的选项）、转录的每一行、环境打勾，逐条断言；
-- `--dump-window` **把回复窗建出来但不显示**，报告标题、状态、输入框占位符、重试是否可用，以及每个选项按钮携带的 `key|请求 id|选项 id`——一个丢了的按钮不会崩溃，只会静静地少一个，所以它必须被断言。它跑三遍：打开的对话、还在启动的（断言 `已 48s` 和输入框不可用）、失败的（断言原因和「重试」可用）。
+Swift 那边**真的编译、真的运行**：
+
+- `--dump` 把它会画出来的菜单打印成文本——状态项图标、表头、`SESSION` / `SESSION2` 两行会话，以及 `OPEN` / `JUMP` / `BLOCKED` / `ENV`，逐条断言；
+- `--dump-window` **把详情弹窗建出来但不显示**，报告 `TITLE` / `STATUS` / `DETAIL`、可用的动作（`OPEN` / `JUMP`）、`NOTE`，以及它是不是 transient 的 popover（`POPOVER`）——一个丢了的动作不会崩溃，只会静静地少一个，所以它必须被断言；
+- `--render <png>` **把弹窗离屏画成一张 PNG**（不弹任何窗口）。`--dump-window` 只能证明控件在、字对；只有画出来才能证明装它们的那个东西**有尺寸**——一个没被约束住的 stack view 会布局成 0 高，看起来和「空的弹窗」一模一样。`test/menubar.mjs` 断言那张 PNG 的尺寸（**360x275**，含 retina 倍数）和它非空。
 
 这两个开关就是为这个加的：没有它们，这一半唯一的验证方式是一双盯着菜单栏的眼睛，而那种验证会腐烂——测试套件里没人会去做。
 
@@ -1051,6 +923,21 @@ openPlan: (card) => [
 ```
 
 **一个 turn = 一条用户请求 + agent 对此做的全部**，**只有最后一条是回答**，前面的是中间过程（工具调用之间的叙述），默认折叠。一屏能宏观看，点开能看细节——平铺出来的是不可读的（实测某条会话 43 条消息里 216 个工具调用）。
+
+### 第三种说话的人：应用上下文
+
+阅读器里有第三种 turn，既不是你也不是 agent：
+
+```
+● 应用上下文 · 组件状态                        2026-10-02 10:03
+    ```json
+    {"path":"…/conversation-ui-demo.html","state":{"project":"coffee","committed":true}}
+    ```
+```
+
+Codex 把**交互组件回传的状态**和 **MCP app 主动发的消息**交给模型时，用的是一次合成的 `untrusted_input` 工具调用，payload 挂在**输出**那一半（`{path, state}` 或 `{kind, source, text, structuredContent}`）。所以在 transcript 里加了一条 `## App context · <source> · <时间>`，阅读器把它当成独立的一轮。
+
+不这么做的后果是静默的：按 `role` 过滤会把它整条丢掉，屏幕上看就是「模型凭空知道你选了什么」；如果只在正文里拼一段，它又会被算进前一条 agent 回复里，读起来像模型自己说的。`test/codex.mjs` 钉住前者的位置与内容，`test/render.mjs` 钉住后者（不许标成「你」、payload 必须可读），`test/smoke.mjs` 用 `__test.messagesFrom` 把标题规则逐条写在文本上——真实会话里可能一条都没有。
 
 ### 行上显示最后使用的模型
 
@@ -1164,13 +1051,7 @@ DSH 自带 `@deepseek-ai/dsh-hmr`，但 base bundle 给它的配置是 `root: []
 1. **只写 `"."` 不够**。base 的 `ignored` 默认含 `**/node_modules`，而插件是从 profile 的 `node_modules` **软链**过来的（`link:` 依赖），所以按软链路径走会被忽略掉；要监听的必须是插件的**真实目录**。`"."` 留着是为了 profile 自己的文件。
 2. **得在启动前配好**。实测：补丁改完不重启，**配置类**改动会立即生效，但**模块监听不会建立**——`root` 只在 hmr 服务建起来时读一次。所以这一步仍然要 **⌘Q 重启一次**，之后就都是自动的。
 
-重载会**重新求值整个模块图**，所以旧的一代必须把自己起的 agent 停掉：`apply` 里加了
-
-```js
-ctx.effect(() => () => stopAllChats(), "session-hub: live conversations");
-```
-
-`ops/chat.js` 里那张「活着的对话」表随模块一起消失，不停就是**每存一次盘泄漏一个 agent 进程**。
+重载会**重新求值整个模块图**，所以旧的一代必须把自己起的东西收掉。插件现在唯一会自己起进程的地方是菜单栏：助手是 Host 的子进程，`apply` 的 dispose 会 `kill` 它并停掉轮询（见「生命周期：跟着 DSH，不落地」）——否则每存一次盘就多留一个菜单栏图标。
 
 仍然需要重启的三种情况：动了框架依赖（HMR 会调 `loader.exit()`）、插件目录**搬家**（`link:` 失效），以及换 profile。
 
@@ -1321,10 +1202,10 @@ dsh-session-hub/
 ├── cordis.patch.yml    # 插入 session-hub 这一行；机器清单就在这里的 config.environments（见上）
 ├── ops/                # 操作契约与已搬出的 op（见上）
 ├── index.js            # 宿主半边：四个扫描器 + 统一模型 + 实时状态 + 预览 + transcript + 删除 + 置顶 + 配置 + 环境切换 + /api 路由
-├── acp.js              # 第三种传输：ACP 客户端内核（见上）
 ├── store.js            # 会话存储的字节从哪来：localStore（本机 fs）/ createRemoteStore（每操作或每批一次 ssh）
 ├── host.js             # 一台机器能做什么：exec / invocation / processes / cwdOf（本机与远端两个实现）
 ├── ssh.js              # ssh 调用怎么拼：shq() 引号、Buffer 不解码、bracketed() 探针哨兵
+├── ways.js             # 一条会话能怎么打开（focus / app / terminal）：从 adapter 的 openPlan 推导，宿主与客户端共用一套说法
 ├── environments.js     # 有哪些环境、读 ~/.ssh/config、探活、记住选了哪个和用户加的机器（描述性，不自己装配）
 ├── menubar.js          # macOS 菜单栏的 Host 半边：写 state.json、读 command.json、找 swiftc 编译并 spawn 助手（见上）
 ├── menubar/
@@ -1337,11 +1218,16 @@ dsh-session-hub/
     ├── render.mjs      # 渲染回归（真实 client.js + 极简 React），含配置编辑器的遮罩→显示→编辑
     ├── reload.mjs      # 热重载替换宿主实现（必须独立进程）
     ├── smoke.mjs       # 宿主半边冒烟测试（读真实会话库）
+    ├── ssh.mjs         # 远端启动器拼出来的那串词，真的交给 /bin/sh 跑一遍
+    ├── cmux.mjs        # cmux 的三个台阶与 <别名>@<项目> 命名（假 cmux CLI 记 argv）
+    ├── kill.mjs        # 停止一个真进程：pid 从进程表来、SIGTERM 真送到、没在跑就不许杀
+    ├── focus.mjs       # `跳到它的窗口`：按 pid / 按 session id / 按 app bundle 三条判据，且跳转什么都不启动
+    ├── imports.mjs     # 静态导入检查：用了没导入 / 导入了没用（宿主半边全部模块）
     ├── delete.mjs      # 删除路径与护栏（自建 fixture，用完即清）
     ├── pins.mjs        # 置顶状态（备份并还原你真实的置顶文件）
     ├── preview.mjs     # 实时预览、hook 汇聚、进程表发现（备份并还原真实的 spool）
     ├── environments.mjs # 环境切换、配置围栏与「连不上不冒充空」（DSH_HOME 指向临时目录）
-    ├── menubar.mjs     # 菜单栏文件协议（假 dispatcher + 假 spawner 跑完整循环），并真的编译、运行 Swift 助手用 --dump 断言渲染
+    ├── menubar.mjs     # 菜单栏文件协议（假 dispatcher + 假 spawner 跑完整循环），并真的编译、运行 Swift 助手，用 --dump 断言菜单、--dump-window 断言控件、--render 把它离屏画成 PNG 断言尺寸
     └── remote.mjs      # 假 ssh 把「远端」跑在本机：批量读、NUL 分帧、探针哨兵、真·远端清单
 ```
 
@@ -1423,22 +1309,20 @@ ctx.inject(["sidebarRightTabs"], (scoped) => {
 ## 测试
 
 ```sh
-node test/acp.mjs      # ACP 内核：握手只发一次、流式顺序、权限往返、冷启动不算卡住、报错带回 stderr
 node test/ssh.mjs      # 远端启动器拼出来的那串词（真交给 /bin/sh 跑一遍）
-node test/chat-remote.mjs  # 假 ssh 把远端搬到本机：ACP 真的从远端起来，权限问题回到面板
-node test/chat-op.mjs  # chat op 的全部状态机：开/说/停、权限队列与越权拒绝
-node test/view.mjs     # session/update 折成 DSH 事件：多 chunk 合一、必需的字段形状
-node test/render.mjs   # 渲染回归：把真实 client.js 在 Node 里渲染一遍（含配置编辑器）
+node test/render.mjs   # 渲染回归：把真实 client.js 在 Node 里渲染一遍（含配置编辑器），并驱动真实拖拽载荷断言它引用的是存储而不是附件
 node test/reload.mjs   # 热重载必须真的换掉宿主实现（两代模块实例共用 globalThis）
-node test/smoke.mjs    # 采集 / 标题 / transcript / 实时状态 / 树的完整性
+node test/codex.mjs    # Codex transcript：应用上下文（组件状态 / MCP app 消息）落在哪、工具调用只留一行、reasoning 与注入内容不泄进正文
+node test/smoke.mjs    # 采集 / 标题 / transcript / 实时状态 / 树的完整性，以及标题规则（含应用上下文）
 node test/delete.mjs   # 删除路径、批量删除与三条护栏
 node test/kill.mjs     # 停止一个真的进程：pid 从进程表来、SIGTERM 真的送达、没在跑就不许杀
 node test/cmux.mjs     # cmux 的三个台阶（新建 / 复用 tab / 只聚焦）与 <别名>@<项目> 的命名，用一个假 cmux CLI 记 argv
 node test/pins.mjs     # 置顶的读写、两种置顶互不干扰、删除时清理
-node test/preview.mjs  # 实时预览的推导、hook 覆盖、sink 的输入校验，以及「终端里直接起的 agent」能否被进程表发现（含它那一行的 CPU/内存）
+node test/focus.mjs    # `跳到它的窗口`：cmux 记录 / 家族树 / app bundle 三条判据，且「没地方可去」时一个命令都不跑
+node test/preview.mjs  # 实时预览的推导、hook 覆盖、sink 的输入校验、「终端里直接起的 agent」能否被进程表发现（含它那一行的 CPU/内存），以及引用与 handoff 载荷（DSH 目录 / pi 文件）
 node test/imports.mjs  # 静态导入检查：用了没导入 / 导入了没用（宿主半边全部模块）
 node test/environments.mjs  # 环境目录、ssh 配置解析、机器管理（加/测/隐藏/忘记）、配置围栏与备份、以及「连不上」绝不冒充「没有会话」
-node test/menubar.mjs  # 菜单栏：配置开关、快照形状、命令协议与去重、对话命令（开/回复/答决定）、dispose 杀助手；并真的 swiftc 编译一次、用 --dump 与 --dump-window 断言菜单与回复窗
+node test/menubar.mjs  # 菜单栏：配置开关、快照形状、命令协议与去重、session-open / session-focus 两个命令、dispose 杀助手；并真的 swiftc 编译一次、用 --dump / --dump-window / --render 断言菜单与会话详情弹窗
 node test/remote.mjs   # 假 ssh 把另一台机器搬到本机：远端存储的每个操作、远端进程表与 cwd、探针哨兵、真·远端清单、一键打开的引号、以及「在跑就不许删」
 ```
 

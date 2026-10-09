@@ -158,7 +158,7 @@ function codeOnly(source) {
 async function hostModules() {
   // Every top-level module, discovered rather than listed: a hand-kept list is
   // how a new module quietly stops being checked — which happened twice already
-  // (ops/ was not scanned, and acp.js would not have been either).
+  // (ops/ was not scanned, and the ACP modules would not have been either).
   const files = (await readdir(root))
     .filter((name) => name.endsWith(".js") && name !== "client.js")
     .sort();

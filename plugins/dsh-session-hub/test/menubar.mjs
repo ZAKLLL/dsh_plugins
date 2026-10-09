@@ -31,7 +31,6 @@ const {
   helperNeedsBuild,
   menubarPaths,
   normalizeMenubarConfig,
-  openChats,
   payloadFor,
   readMenubarCommand,
   startMenubar,
@@ -70,6 +69,9 @@ console.log("menubar: config normalization");
 const PREVIEW = {
   ok: true,
   runningCount: 2,
+  // cmux is on this machine, which is what decides the *word* on the open button
+  // ("在 cmux 中打开" rather than "在终端里继续").
+  cmux: true,
   sessions: [
     {
       key: "claude:/tmp/a.jsonl",
@@ -84,6 +86,13 @@ const PREVIEW = {
       rssKb: 831488,
       resumeCommand: "claude --resume abc",
       pending: null,
+      // The detail popup's own facts: a model name and the last time the row did
+      // anything. `blocked` is null here and set on the row below.
+      model: "claude-sonnet-4-5",
+      at: 1760000000000,
+      blocked: null,
+      jump: { kind: "app", label: "ChatGPT" },
+      canOpen: true,
       // Present in a real preview and deliberately dropped from the menu
       // document: it would be rewritten every couple of seconds for nothing.
       input: "the prompt that started it",
@@ -102,6 +111,13 @@ const PREVIEW = {
       rssKb: null,
       resumeCommand: null,
       pending: { kind: "approval", label: "bash", count: 1 },
+      model: null,
+      at: null,
+      // A DSH row on another machine: the popup must be able to say why it has no
+      // button, from facts rather than from a sentence the Host wrote.
+      blocked: { clientOwned: true, remote: true },
+      jump: null,
+      canOpen: false,
     },
   ],
 };
@@ -127,6 +143,18 @@ equal(snapshot.sessions[1].elapsedMs, null, "and so is a missing uptime");
 equal(snapshot.active.id, "pro14uu", "the active machine is named");
 equal(snapshot.environments.length, 2, "and the whole list comes along, for the switcher");
 equal(snapshot.error, null);
+equal(snapshot.sessions[0].model, "claude-sonnet-4-5", "the model travels, because the detail popup shows it");
+equal(snapshot.sessions[0].at, 1760000000000, "and so does when the row last did anything");
+equal(snapshot.sessions[0].blocked, null, "a row with a way to open it has nothing to explain");
+equal(
+  snapshot.sessions[1].blocked.clientOwned,
+  true,
+  "and one without carries the facts that say why, for the popup to word",
+);
+equal(snapshot.sessions[0].jump.label, "ChatGPT", "the popup can name where a jump goes");
+equal(snapshot.sessions[0].canOpen, true, "and whether it can be opened from here at all");
+equal(snapshot.sessions[1].canOpen, false, "which a DSH row on another machine cannot");
+equal(snapshot.chats, undefined, "there is no conversation document any more — the ACP half is gone");
 
 const failed = buildMenubarState({
   environments: ENVIRONMENTS,
@@ -140,110 +168,38 @@ equal(failed.active.id, "pro14uu", "but the switcher still knows where the panel
 console.log("menubar: snapshot shape, including the unreachable case");
 
 /* ------------------------------------------------------------------ *
- * 2a. A conversation that is starting, and one that failed to start
+ * 2a. A session that is opening, and one that failed to open
  * ------------------------------------------------------------------ */
 
-// These two are the whole reason the window can be honest. Without them it can
-// only ever say "opening…", which after a minute is not a status but a lie: the
-// first `npx` of an agent's ACP server really can take that long.
+// These two are the whole reason the popup can be honest. Without them it can
+// only ever say "opening…", which after a while is not a status but a lie: cmux
+// can genuinely take seconds to come up, and a refusal has to be sayable where
+// the click was made.
 const starting = buildMenubarState({
   environments: ENVIRONMENTS,
   preview: PREVIEW,
-  chats: [],
   opening: { key: "claude:/tmp/a.jsonl", at: 5000 },
   failures: [],
   now: 53000,
 });
-equal(starting.opening.key, "claude:/tmp/a.jsonl", "a conversation that is still starting must be reported");
-equal(starting.opening.elapsedMs, 48000, "with how long it has been starting, so the window can say it out loud");
+equal(starting.opening.key, "claude:/tmp/a.jsonl", "a session that is still opening must be reported");
+equal(starting.opening.elapsedMs, 48000, "with how long it has been opening, so the popup can say it out loud");
 equal(starting.failures.length, 0, "and it is not a failure");
-equal(starting.chats.length, 0);
 
 const broken = buildMenubarState({
   environments: ENVIRONMENTS,
   preview: PREVIEW,
-  chats: [],
   opening: null,
   failures: [
-    { key: "claude:/tmp/a.jsonl", message: "npx exited with code 1", at: 60000 },
-    { key: "claude:/gone.jsonl", message: "no ACP server", at: 60000 },
+    { key: "claude:/tmp/a.jsonl", message: "cmux refused", at: 60000 },
+    { key: "claude:/gone.jsonl", message: "no way to open it", at: 60000 },
   ],
   now: 60000,
 });
-equal(broken.failures.length, 2, "a start that failed must be reported");
-equal(broken.failures[0].message, "npx exited with code 1", "with the reason, not just a flag");
+equal(broken.failures.length, 2, "an open that failed must be reported");
+equal(broken.failures[0].message, "cmux refused", "with the reason, not just a flag");
 equal(broken.opening, null, "and the two states are distinct — a failure is not still opening");
-
-// Once a conversation is open, the failure it recovered from must not linger: a
-// stale error next to a working transcript is worse than no error at all.
-const recovered = buildMenubarState({
-  environments: ENVIRONMENTS,
-  preview: PREVIEW,
-  chats: [
-    {
-      key: "claude:/tmp/a.jsonl",
-      title: "a chat",
-      messages: [],
-      pending: [],
-    },
-  ],
-  opening: null,
-  failures: [{ key: "claude:/tmp/a.jsonl", message: "timed out", at: 60000 }],
-  now: 61000,
-});
-equal(recovered.failures.length, 0, "a conversation that came up clears its own failure");
-console.log("menubar: a start that is slow, and one that failed");
-
-/* ------------------------------------------------------------------ *
- * 2b. The conversations in that snapshot
- * ------------------------------------------------------------------ */
-
-const longText = "x".repeat(4000);
-const trimmed = openChats([
-  {
-    key: "codex:/a.jsonl",
-    title: "a chat",
-    agent: "codex",
-    agentLabel: "Codex",
-    environment: "pro14",
-    sessionId: "sess-1",
-    cwd: "/tmp/work",
-    resumeCommand: "codex resume def",
-    busy: true,
-    messages: Array.from({ length: 20 }, (_unused, index) => ({ role: "assistant", text: `line ${index}` })),
-    pending: [
-      {
-        id: "perm-1",
-        expiresAt: 99,
-        toolCall: { title: "bash", kind: "execute" },
-        options: [
-          { optionId: "allow", name: "允许一次", kind: "allow_once" },
-          { optionId: "reject", name: "拒绝" },
-          { name: "没有 id 的选项" },
-        ],
-      },
-    ],
-    // A preview's prose must not ride along into the conversation document.
-    input: "not for the wire",
-  },
-  { key: null },
-]);
-equal(trimmed.length, 2, "every open conversation is carried");
-equal(trimmed[0].messages.length, 10, "but only the tail of a conversation — this file is rewritten on a timer");
-equal(trimmed[0].messages[9].text, "line 19", "and it is the newest ten");
-equal(trimmed[0].input, undefined, "a field nobody declared does not leak through");
-equal(trimmed[0].busy, true, "the busy flag survives, so the window can say so");
-equal(trimmed[0].options, undefined, "options belong to a decision, not to the conversation");
-equal(trimmed[0].pending[0].options.length, 2, "an option without an id is not offered — it could not be answered");
-equal(trimmed[0].pending[0].options[0].name, "允许一次", "and the agent's own wording is what is shown");
-equal(trimmed[0].cwd, "/tmp/work", "the window can copy the working directory");
-equal(trimmed[0].resumeCommand, "codex resume def");
-
-const capped = openChats([{ key: "k", messages: [{ role: "assistant", text: longText }] }]);
-ok(capped[0].messages[0].text.length < longText.length, "a very long answer is capped for the wire");
-ok(capped[0].messages[0].text.endsWith("…"), "and says so, rather than looking truncated by accident");
-equal(openChats(undefined).length, 0, "no conversations is a normal answer");
-console.log("menubar: conversation trimming and option copying");
+console.log("menubar: an open that is slow, and one that failed");
 
 /* ------------------------------------------------------------------ *
  * 3. The command protocol
@@ -263,36 +219,37 @@ equal(validMenubarCommand({ action: "environment", id: "", seq: 5 }), null, "an 
 equal(validMenubarCommand(null), null);
 equal(validMenubarCommand([{ action: "refresh", seq: 6 }]), null, "an array is not a command");
 
-// The conversation commands, which is how the menu bar drives ACP.
-equal(validMenubarCommand({ action: "chat-open", key: "k", seq: 7 }).key, "k", "a conversation can be opened");
-equal(validMenubarCommand({ action: "chat-stop", key: "k", seq: 8 }).key, "k");
-const prompt = validMenubarCommand({ action: "chat-prompt", key: "k", text: "hello", seq: 9 });
-equal(prompt.text, "hello", "and a turn can be sent");
-equal(validMenubarCommand({ action: "chat-prompt", key: "k", seq: 10 }), null, "an empty turn is refused");
-equal(
-  validMenubarCommand({ action: "chat-prompt", text: "hello", seq: 11 }),
-  null,
-  "a turn with no conversation is refused",
-);
-const answer = validMenubarCommand({ action: "chat-permission", key: "k", id: "perm-1", optionId: "allow", seq: 12 });
-equal(answer.optionId, "allow", "a decision carries the option the agent offered");
-equal(
-  validMenubarCommand({ action: "chat-permission", key: "k", id: "perm-1", optionId: "", seq: 13 }).optionId,
-  "",
-  "and an empty option id survives, because that is how a surface says refuse",
-);
-equal(
-  validMenubarCommand({ action: "chat-permission", key: "k", seq: 14 }),
-  null,
-  "but a decision with no request id is refused",
-);
-console.log("menubar: command validation, including the conversation commands");
+// The conversation commands are gone with the ACP half: the menu bar's whole
+// vocabulary is a switch, a refresh, a jump and an open.
+for (const action of ["chat-open", "chat-stop", "chat-prompt", "chat-permission"]) {
+  equal(
+    validMenubarCommand({ action, key: "k", id: "i", text: "t", seq: 7 }),
+    null,
+    `a removed conversation command must be refused, not forwarded: ${action}`,
+  );
+}
+console.log("menubar: command validation");
 
-equal(payloadFor({ action: "chat-prompt", key: "k", text: "hi" }).op, "chat", "a turn becomes the chat op");
-equal(payloadFor({ action: "chat-prompt", key: "k", text: "hi" }).action, "prompt", "with the prompt action");
-equal(payloadFor({ action: "chat-permission", key: "k", id: "p", optionId: "" }).op, "chatPermission");
-equal(payloadFor({ action: "chat-permission", key: "k", id: "p" }).optionId, "", "an absent answer becomes a refusal");
-equal(payloadFor({ action: "chat-open", key: "k" }).action, "open");
+// Jumping to a session's window. It is the action that starts nothing, which is
+// why it is the one offered for a session whose agent is already running.
+equal(
+  validMenubarCommand({ action: "session-focus", key: "k", seq: 15 }).key,
+  "k",
+  "a session can be jumped to by its window",
+);
+equal(validMenubarCommand({ action: "session-focus", seq: 16 }), null, "but a jump with no session is refused");
+equal(payloadFor({ action: "session-focus", key: "k" }).op, "open", "a jump is the open op");
+equal(payloadFor({ action: "session-focus", key: "k" }).via, "focus", "asked for the focus way specifically");
+
+// And opening it, which is the same command the panel sends for its terminal
+// way: the Host owns the ladder (cmux first, then a terminal), so the surface
+// only has to name the way. Two surfaces, one ladder.
+equal(validMenubarCommand({ action: "session-open", key: "k", seq: 17 }).key, "k", "a session can be opened");
+equal(validMenubarCommand({ action: "session-open", seq: 18 }), null, "but not without naming which one");
+equal(payloadFor({ action: "session-open", key: "k" }).op, "open", "opening is the open op");
+equal(payloadFor({ action: "session-open", key: "k" }).via, "terminal", "on the transport way the panel uses");
+console.log("menubar: a jump is a command like any other, and carries no transport");
+
 equal(payloadFor({ action: "environment", id: "e" }).op, "environment");
 equal(payloadFor({ action: "refresh" }), null, "a refresh needs no op — publishing is the refresh");
 console.log("menubar: command to op mapping");
@@ -333,32 +290,11 @@ const isDarwin = process.platform === "darwin";
 if (!isDarwin) {
   console.log("menubar: not macOS — skipping the bridge loop and the native rendering check");
 } else {
-  const PREVIEW_WITH_CHAT = {
+  const PREVIEW_WITH_WINDOWS = {
     ...PREVIEW,
-    sessions: PREVIEW.sessions.map((session, index) => ({ ...session, canChat: index === 0 })),
-  };
-  const OPEN_CHAT = {
-    key: "claude:/tmp/a.jsonl",
-    title: "a session",
-    agent: "claude",
-    agentLabel: "Claude Code",
-    environment: null,
-    sessionId: "sess-1",
-    cwd: "/tmp/a",
-    resumeCommand: "claude --resume abc",
-    busy: false,
-    messages: [
-      { role: "user", text: "hello there" },
-      { role: "assistant", text: "hi" },
-    ],
-    pending: [
-      {
-        id: "perm-1",
-        expiresAt: 9,
-        toolCall: { title: "bash", kind: "execute" },
-        options: [{ optionId: "allow", name: "允许一次" }, { optionId: "reject", name: "拒绝" }],
-      },
-    ],
+    // Whether cmux is here changes the *word* on the open button, so the machine
+    // fact travels with the answer rather than being assumed by the surface.
+    cmux: true,
   };
 
   const seen = [];
@@ -366,29 +302,33 @@ if (!isDarwin) {
   const killed = [];
   const problems = [];
 
-  // A conversation whose start never answers. This is not a hypothetical: the
-  // first open of an agent's ACP server runs `npx`, which downloads a package
-  // and its whole dependency tree, and it is the case that made the first
-  // version of this bridge stop reading commands forever.
-  let releaseHang = () => {};
-  const hanging = new Promise((resolve) => {
-    releaseHang = resolve;
+  // A window that takes its time. This is not a hypothetical: a cmux that has to
+  // start waits up to fifteen seconds before it is usable, and it is the case
+  // that made the first version of this bridge stop reading commands forever.
+  let releaseWindow = () => {};
+  const hangingWindow = new Promise((resolve) => {
+    releaseWindow = resolve;
   });
 
   const dispose = startMenubar(
     {},
-    { menubar: { enabled: true, stateIntervalMs: 20, commandIntervalMs: 10, chatIntervalMs: 10 } },
+    { menubar: { enabled: true, stateIntervalMs: 20, commandIntervalMs: 10 } },
     {
       dispatch: async (payload) => {
         seen.push(payload);
-        if (payload.op === "preview") return PREVIEW_WITH_CHAT;
-        if (payload.op === "chat" && payload.action === "read") return { ok: true, chats: [OPEN_CHAT] };
-        if (payload.op === "chat" && payload.key === "slow:/tmp/slow.jsonl") return hanging;
-        if (payload.op === "chat" && payload.key === "broken:/tmp/b.jsonl") throw new Error("npx exited with code 1");
-        if (payload.op === "chat") return { ok: true, sessionId: "sess-1" };
-        if (payload.op === "chatPermission") return { ok: true, answered: true };
+        if (payload.op === "preview") return PREVIEW_WITH_WINDOWS;
+        if (payload.op === "open" && payload.key === "slow:/tmp/window.jsonl") return hangingWindow;
+        // An op that *throws*, which is how a cmux that cannot be started fails.
+        if (payload.op === "open" && payload.key === "broken:/tmp/b.jsonl") throw new Error("cmux refused to start");
+        // And one that *answers* no, rather than throwing: this is how the open
+        // op reports an ordinary refusal — a row that is gone, or a way the
+        // machine cannot honour. Reading that as success is what left the popup
+        // on "正在打开…" forever.
+        if (payload.op === "open" && payload.key === "refused:/tmp/r.jsonl") {
+          return { ok: false, error: "no way to open this session here" };
+        }
         if (payload.op === "environment") return { ok: true, active: { id: payload.id }, environments: ENVIRONMENTS.environments };
-        return { ok: false, error: `unexpected op ${payload.op}` };
+        return { ok: true };
       },
       environmentInfo: () => ENVIRONMENTS,
       ensureHelper: async () => ({ ok: true, binary: join(dir, "fake-helper"), built: false }),
@@ -421,56 +361,30 @@ if (!isDarwin) {
   equal(written.runningCount, PREVIEW.runningCount, "the state file must carry the preview's count");
   equal(written.sessions.length, 2, "and its sessions");
   ok(written.generatedAt > 0, "stamped with a real clock");
-  ok(
-    seen.some((payload) => payload.op === "chat" && payload.action === "read"),
-    "the bridge must ask for the open conversations, not just the sessions",
-  );
-  equal(written.chats.length, 1, "and publish them");
-  equal(written.chats[0].messages.length, 2, "with their transcript");
-  equal(written.chats[0].pending[0].options.length, 2, "and the decision the agent is waiting on");
-  equal(written.sessions[0].canChat, true, "a session that can be answered says so");
-  equal(written.sessions[1].canChat, false, "and one that cannot does not pretend it can");
-  ok(
-    await waitFor(() => seen.filter((payload) => payload.op === "chat" && payload.action === "read").length >= 3, "a faster cadence"),
-    "the publish cadence must speed up while a conversation is open",
-  );
-  console.log("menubar: the bridge publishes the open conversations");
+  equal(written.chats, undefined, "no conversation document at all: the ACP half is gone");
+  equal(written.sessions[0].jump?.label, "ChatGPT", "a session with somewhere to go publishes where");
+  equal(written.sessions[1].jump ?? null, null, "and one without publishes nothing, not a false flag");
+  equal(written.cmux, true, "whether cmux is here travels with the answer, so the button can say it");
+  equal(written.sessions[0].canOpen, true, "and so does whether this row can be opened from here at all");
+  equal(written.sessions[1].canOpen, false, "which a DSH row cannot: only the panel can hand it to a DSH window");
+  equal(written.sessions[0].model, "claude-sonnet-4-5", "the detail popup's facts travel with the row");
+  equal(written.sessions[1].blocked.clientOwned, true, "including the reason a row has no button");
+  console.log("menubar: the bridge publishes the sessions the popup details");
 
-  // The three conversation commands, end to end through the file protocol.
-  await writeFile(paths.command, JSON.stringify({ action: "chat-open", key: "claude:/tmp/a.jsonl", seq: 200 }), "utf8");
+  // The window-opening command, end to end through the file protocol.
+  await writeFile(paths.command, JSON.stringify({ action: "session-open", key: "claude:/tmp/a.jsonl", seq: 200 }), "utf8");
   ok(
-    await waitFor(() => seen.some((payload) => payload.op === "chat" && payload.action === "open"), "the chat-open"),
-    "opening a conversation from the menu must reach the chat op",
+    await waitFor(() => seen.some((payload) => payload.op === "open" && payload.key === "claude:/tmp/a.jsonl"), "the open"),
+    "opening a session from the menu must reach the open op",
   );
+  equal(seen.find((payload) => payload.key === "claude:/tmp/a.jsonl").via, "terminal", "on the transport way the panel uses");
 
-  await writeFile(
-    paths.command,
-    JSON.stringify({ action: "chat-prompt", key: "claude:/tmp/a.jsonl", text: "接着写", seq: 201 }),
-    "utf8",
-  );
+  await writeFile(paths.command, JSON.stringify({ action: "session-focus", key: "claude:/tmp/a.jsonl", seq: 201 }), "utf8");
   ok(
-    await waitFor(() => seen.some((payload) => payload.op === "chat" && payload.action === "prompt"), "the prompt"),
-    "a reply typed in the window must reach the chat op",
+    await waitFor(() => seen.some((payload) => payload.op === "open" && payload.via === "focus"), "the jump"),
+    "jumping to a session's window must reach the open op",
   );
-  equal(
-    seen.find((payload) => payload.action === "prompt").text,
-    "接着写",
-    "with the text verbatim, including non-ASCII",
-  );
-
-  await writeFile(
-    paths.command,
-    JSON.stringify({ action: "chat-permission", key: "claude:/tmp/a.jsonl", id: "perm-1", optionId: "allow", seq: 202 }),
-    "utf8",
-  );
-  ok(
-    await waitFor(() => seen.some((payload) => payload.op === "chatPermission"), "the permission answer"),
-    "answering a decision must reach the permission op",
-  );
-  const answered = seen.find((payload) => payload.op === "chatPermission");
-  equal(answered.id, "perm-1", "naming the request");
-  equal(answered.optionId, "allow", "and the agent's own option");
-  console.log("menubar: open, prompt and answer all reach the chat ops");
+  console.log("menubar: both open and jump reach the same op the panel calls");
 
   // A switch from the menu goes through the environment op, exactly as a click
   // in the panel would, so the choice is persisted the same way.
@@ -487,23 +401,23 @@ if (!isDarwin) {
   ok(await waitFor(() => missing(paths.command), "the command file to be consumed"), "the command must be consumed");
 
   /* ---- the slow open, which is the bug this shape exists to prevent ---- */
-  // One click on an agent whose ACP server has never been fetched starts an
-  // `npx` that downloads a whole dependency tree. It must not be allowed to hold
-  // the command channel: the next click has to be read while it is still going.
-  await writeFile(paths.command, JSON.stringify({ action: "chat-open", key: "slow:/tmp/slow.jsonl", seq: 400 }), "utf8");
+  // A cmux that has to be started waits up to fifteen seconds. It must not be
+  // allowed to hold the command channel: the next click has to be read while it
+  // is still going.
+  await writeFile(paths.command, JSON.stringify({ action: "session-open", key: "slow:/tmp/window.jsonl", seq: 400 }), "utf8");
   ok(
     await waitFor(
-      () => seen.some((payload) => payload.op === "chat" && payload.key === "slow:/tmp/slow.jsonl"),
+      () => seen.some((payload) => payload.op === "open" && payload.key === "slow:/tmp/window.jsonl"),
       "the slow open to be dispatched",
     ),
-    "a slow conversation must still be started",
+    "a slow open must still be started",
   );
   ok(
     await waitFor(
-      () => JSON.parse(readFileSync(paths.state, "utf8")).opening?.key === "slow:/tmp/slow.jsonl",
-      "the snapshot to say it is still starting",
+      () => JSON.parse(readFileSync(paths.state, "utf8")).opening?.key === "slow:/tmp/window.jsonl",
+      "the snapshot to say it is still opening",
     ),
-    "and the window must be told it is still starting, rather than left with a bare 'opening…'",
+    "and the popup must be told it is still opening, rather than left with a bare 'opening…'",
   );
   const envBefore = seen.filter((payload) => payload.op === "environment").length;
   await writeFile(paths.command, JSON.stringify({ action: "environment", id: "local", seq: 401 }), "utf8");
@@ -515,40 +429,64 @@ if (!isDarwin) {
     "a slow open must not wedge the command channel — this is the exact regression that shipped once",
   );
   // A second click on the same row while it is coming up must not start a second
-  // agent for one conversation.
-  await writeFile(paths.command, JSON.stringify({ action: "chat-open", key: "slow:/tmp/slow.jsonl", seq: 402 }), "utf8");
+  // window for one session.
+  await writeFile(paths.command, JSON.stringify({ action: "session-open", key: "slow:/tmp/window.jsonl", seq: 402 }), "utf8");
   await new Promise((resolve) => setTimeout(resolve, 150));
   equal(
-    seen.filter((payload) => payload.op === "chat" && payload.key === "slow:/tmp/slow.jsonl").length,
+    seen.filter((payload) => payload.op === "open" && payload.key === "slow:/tmp/window.jsonl").length,
     1,
     "a duplicate open while one is in flight must be dropped, not started twice",
   );
 
-  // A start that fails outright is published with its reason, so the window can
+  // An open that fails outright is published with its reason, so the popup can
   // say what went wrong and offer to try again instead of spinning forever.
-  await writeFile(paths.command, JSON.stringify({ action: "chat-open", key: "broken:/tmp/b.jsonl", seq: 403 }), "utf8");
+  await writeFile(paths.command, JSON.stringify({ action: "session-open", key: "broken:/tmp/b.jsonl", seq: 403 }), "utf8");
   ok(
     await waitFor(
       () => (JSON.parse(readFileSync(paths.state, "utf8")).failures ?? []).some((f) => f.key === "broken:/tmp/b.jsonl"),
       "the failure to reach the snapshot",
     ),
-    "a failed start must be published, not swallowed",
+    "a failed open must be published, not swallowed",
   );
   equal(
     JSON.parse(readFileSync(paths.state, "utf8")).failures.find((f) => f.key === "broken:/tmp/b.jsonl").message,
-    "npx exited with code 1",
-    "with the agent server's own reason",
+    "cmux refused to start",
+    "with the op's own reason",
   );
-  ok(problems.some((reason) => /could not open a conversation/.test(reason)), "and reported to the host log too");
+  ok(problems.some((reason) => /could not open a session/.test(reason)), "and reported to the host log too");
 
-  // Releasing the hang is what a slow `npx` finally finishing looks like: the
-  // window must stop saying "still starting".
-  releaseHang();
+  // ...and the same holds for an op that *answers* `{ok:false}` instead of
+  // throwing, which is how the open op reports an ordinary refusal — a way this
+  // machine cannot honour, a row that is gone. Treating that answer as success
+  // is what left the popup on "正在打开…" forever: the command was consumed, no
+  // window appeared, and there was nothing to retry.
+  await writeFile(paths.command, JSON.stringify({ action: "session-open", key: "refused:/tmp/r.jsonl", seq: 404 }), "utf8");
+  ok(
+    await waitFor(
+      () => (JSON.parse(readFileSync(paths.state, "utf8")).failures ?? []).some((f) => f.key === "refused:/tmp/r.jsonl"),
+      "an answered refusal to reach the snapshot",
+    ),
+    "an op that answers {ok:false} must be published as a failure, not read as success",
+  );
+  equal(
+    JSON.parse(readFileSync(paths.state, "utf8")).failures.find((f) => f.key === "refused:/tmp/r.jsonl").message,
+    "no way to open this session here",
+    "with the op's own words, verbatim",
+  );
+  ok(
+    await waitFor(() => JSON.parse(readFileSync(paths.state, "utf8")).opening === null, "the refused open to settle"),
+    "and it is a failure, not an open still coming up",
+  );
+  console.log("menubar: an op that answers no is a failure too, with its reason in the popup");
+
+  // Releasing the hang is what a slow cmux finally finishing looks like: the
+  // popup must stop saying "still opening".
+  releaseWindow();
   ok(
     await waitFor(() => JSON.parse(readFileSync(paths.state, "utf8")).opening === null, "the opening flag to clear"),
-    "once the open settles, the window stops being told it is still starting",
+    "once the open settles, the popup stops being told it is still opening",
   );
-  console.log("menubar: a slow open, a duplicate click, a failed start, and the channel staying open");
+  console.log("menubar: a slow open, a duplicate click, a failed open, and the channel staying open");
 
   // A refresh asks for nothing but a fresh snapshot.
   const beforeRefresh = seen.filter((payload) => payload.op === "environment").length;
@@ -603,92 +541,246 @@ if (!isDarwin) {
     // The dump is the menu, as text. Asserting it here is what makes the Swift
     // formatting — two lines, units, the pending warning — a checked fact rather
     // than something only a pair of eyes on a menu bar would notice.
+    const writeState = (state) => writeFile(paths.state, JSON.stringify(state), "utf8");
+    const dumpMenu = async () => (await execFileAsync(paths.binary, ["--dir", dir, "--dump"])).stdout;
+    const dumpWindow = async () => (await execFileAsync(paths.binary, ["--dir", dir, "--dump-window"])).stdout;
+
+    // Rebuilt through the real builder for each case: `opening` carries a
+    // timestamp into the document and an elapsed time out of it, so spreading a
+    // *built* state and editing one field would hand the helper a shape it cannot
+    // read.
+    const swiftArgs = { environments: ENVIRONMENTS, preview: PREVIEW, now: Date.now() };
+    // A row with nowhere to jump to: the open button is the only action there, so
+    // the states below (a slow start, a failure) are *its* states rather than the
+    // jump's.
+    const noJumpPreview = {
+      ...PREVIEW,
+      sessions: PREVIEW.sessions.map((session) => ({ ...session, jump: null })),
+    };
     const swiftState = buildMenubarState({
-      environments: ENVIRONMENTS,
-      preview: PREVIEW_WITH_CHAT,
-      chats: [OPEN_CHAT],
-      now: Date.now(),
+      ...swiftArgs,
+      opening: { key: "claude:/tmp/a.jsonl", at: Date.now() - 1200 },
     });
-    await writeFile(paths.state, JSON.stringify(swiftState), "utf8");
-    const dump = (await execFileAsync(paths.binary, ["--dir", dir, "--dump"])).stdout;
-    ok(dump.includes("STATUS exclamationmark.triangle 2"), `a pending session must warn in the status item:\n${dump}`);
+    await writeState(swiftState);
+    const dump = await dumpMenu();
+    ok(dump.includes("STATUS exclamationmark.triangle 2"), `a session waiting on a person must warn in the status item:\n${dump}`);
     ok(dump.includes("HEADER 运行中 2 · pro14"), `the header must name the count and the machine:\n${dump}`);
-    ok(dump.includes("SESSION ⚠ in-app"), `a waiting session must be flagged:\n${dump}`);
+    ok(dump.includes("HEADER2 更新于"), `and say when the snapshot was taken:\n${dump}`);
+    ok(dump.includes("SESSION a session"), `a row must be titled with the session:\n${dump}`);
     ok(
-      dump.includes("Claude Code · work_tree_dev · 3.2% · 812 MB · 2m"),
-      `a session line must spell out agent, project, CPU, memory and uptime:\n${dump}`,
+      dump.includes("Claude Code · work_tree_dev · 3.2% · 812 MB · 2m · 正在打开…"),
+      `a row must spell out agent, project, CPU, memory, uptime and what it is doing:\n${dump}`,
     );
+    ok(dump.includes("SESSION ⚠ in-app"), `a session waiting on a person must be flagged in the menu:\n${dump}`);
     ok(dump.includes("等确认 bash"), `and say what it is waiting on:\n${dump}`);
-    ok(dump.includes("等你决定"), `a session with a live conversation must say so:\n${dump}`);
-    ok(dump.includes(`CANCHAT claude:/tmp/a.jsonl`), `and only a session that can be answered is clickable:\n${dump}`);
-    // The decision block: the agent's own options, verbatim.
-    ok(dump.includes("DECISION bash | a session"), `a waiting decision must be named:\n${dump}`);
-    ok(dump.includes("OPTION 允许一次") && dump.includes("OPTION 拒绝"), `with the agent's own options:\n${dump}`);
+    ok(dump.includes("无法从这里打开"), `a row with no way to open it must say so:\n${dump}`);
+    ok(
+      dump.includes("OPEN claude:/tmp/a.jsonl 在 cmux 中打开"),
+      `the openable row must name the transport it uses, cmux first:\n${dump}`,
+    );
+    ok(
+      dump.includes("JUMP claude:/tmp/a.jsonl 跳到 ChatGPT"),
+      `and the window a live session can be jumped to, named rather than implied:\n${dump}`,
+    );
+    ok(
+      dump.includes("BLOCKED dsh:/tmp/b.jsonl DSH 会话由那台机器上的 DSH 自己打开，这里没有窗口可以承载它"),
+      `while the row nothing can open carries the reason, worded by this half:\n${dump}`,
+    );
     ok(dump.includes("ENV * pro14"), `the active machine must be ticked in the switcher:\n${dump}`);
     ok(dump.includes("ENV   本机"), `and the others listed:\n${dump}`);
-    // The transcript is rendered by the same function the window uses.
-    ok(dump.includes("CHAT claude:/tmp/a.jsonl"), `the open conversation must be reported:\n${dump}`);
-    ok(dump.includes("T|你") && dump.includes("T|hello there"), `with the person's own turn:\n${dump}`);
-    ok(dump.includes("T|回答") && dump.includes("T|hi"), `and the agent's:\n${dump}`);
-    console.log("menubar: the native helper builds, runs, and renders the snapshot");
+    console.log("menubar: the native helper builds, runs, and reads back the menu");
 
-    // And the window itself — built, laid out, and reporting its own controls.
-    const window_ = (await execFileAsync(paths.binary, ["--dir", dir, "--dump-window"])).stdout;
-    ok(window_.includes("TITLE a session"), `the window must be titled with the session:\n${window_}`);
-    ok(window_.includes("STATUS 等你决定 · 本机"), `and say what it is waiting on:\n${window_}`);
-    ok(window_.includes("PLACEHOLDER 回复…（回车发送）"), `with a reply field:\n${window_}`);
-    ok(window_.includes("PERMVISIBLE 1"), `the decision row must be visible:\n${window_}`);
-    ok(window_.includes("PROMPT ⚠ bash"), `naming the tool it is about:\n${window_}`);
+    // And the detail popup — built, laid out, and reporting its own controls. It
+    // is one session's detail, so the first row is the one it shows.
+    const window_ = await dumpWindow();
+    ok(window_.includes("TITLE a session"), `the popup must be titled with the session:\n${window_}`);
+    ok(window_.includes("STATUS 正在打开…"), `and be in the state the snapshot reports:\n${window_}`);
+    for (const line of [
+      "DETAIL 代理 Claude Code",
+      "DETAIL 项目 work_tree_dev",
+      "DETAIL 目录 /Users/zakl/projects/work_tree_dev",
+      "DETAIL PID 4242",
+      "DETAIL 运行 2m",
+      "DETAIL CPU 3.2%",
+      "DETAIL 内存 812 MB",
+      "DETAIL 模型 claude-sonnet-4-5",
+      "DETAIL 将输入 claude --resume abc",
+    ]) {
+      ok(window_.includes(line), `the popup must carry this row's own facts — ${line}:\n${window_}`);
+    }
+    ok(/DETAIL 最近活动 \S+/.test(window_), `including when it last did anything:\n${window_}`);
+    // Both are possible in the snapshot, and only the jump is offered: a session
+    // that is already running somewhere must not also offer to start a second copy.
     ok(
-      window_.includes(`BUTTON 允许一次 -> claude:/tmp/a.jsonl|perm-1|allow`),
-      `and each option must carry the key, request and option it answers:\n${window_}`,
+      window_.includes("JUMP 1 跳到 ChatGPT enabled"),
+      `a session with a window must offer the jump, named:\n${window_}`,
     );
     ok(
-      window_.includes(`BUTTON 拒绝 -> claude:/tmp/a.jsonl|perm-1|reject`),
-      `so a click cannot answer the wrong question:\n${window_}`,
+      window_.includes("OPEN 0"),
+      `and must not also offer to open one of its own:\n${window_}`,
     );
-    console.log("menubar: the quick reply window builds and carries its decision payloads");
+    ok(window_.includes("NOTE 0 "), `a row with a button needs no explanation:\n${window_}`);
+    // The surface itself: a popover hanging off the menu bar icon, not a floating
+    // window to find and close. `.transient` is what makes it go away when the
+    // person looks away, which is the whole reason for the change.
+    ok(
+      window_.includes("POPOVER 1 transient"),
+      `the detail surface must be anchored to the icon and transient, not a window:\n${window_}`,
+    );
+    console.log("menubar: the detail popup builds and reads back this row's facts");
 
-    // The two empty states, which are the ones a person actually saw go wrong:
-    // a slow first start has to look slow, and a failure has to look failed.
-    await writeFile(
-      paths.state,
-      JSON.stringify({
-        ...swiftState,
-        chats: [],
-        opening: { key: "claude:/tmp/a.jsonl", elapsedMs: 48000 },
-        failures: [],
+    // A row nothing can open: both buttons gone, and the reason where they would
+    // have been. "No button" is only an answer if the popup says why — otherwise
+    // a session that cannot be opened looks exactly like one that broke.
+    await writeState(
+      buildMenubarState({
+        environments: ENVIRONMENTS,
+        preview: { ...PREVIEW, sessions: [PREVIEW.sessions[1]] },
+        now: Date.now(),
       }),
-      "utf8",
     );
-    const slow = (await execFileAsync(paths.binary, ["--dir", dir, "--dump-window"])).stdout;
+    const blockedWindow = await dumpWindow();
+    ok(blockedWindow.includes("TITLE in-app"), `the blocked row must still name itself:\n${blockedWindow}`);
+    ok(blockedWindow.includes("STATUS 等待输入"), `and say what it is waiting on:\n${blockedWindow}`);
+    ok(blockedWindow.includes("OPEN 0") && blockedWindow.includes("JUMP 0"), `with neither button offered:\n${blockedWindow}`);
     ok(
-      slow.includes("STATUS 正在打开对话… 已 48s"),
+      blockedWindow.includes("NOTE 1 DSH 会话由那台机器上的 DSH 自己打开"),
+      `and the reason on screen instead:\n${blockedWindow}`,
+    );
+
+    // And that it can actually be *drawn*. The dump proves the controls exist;
+    // only a render proves the thing holding them has a size — an unconstrained
+    // stack view lays out to nothing and looks exactly like a popover with no
+    // content. Four layout bugs were found this way, so it is a check now.
+    await writeState(swiftState);
+    const png = join(dir, "popover.png");
+    const rendered = (await execFileAsync(paths.binary, ["--dir", dir, "--render", png])).stdout;
+    const size = /RENDER (\d+)x(\d+)/.exec(rendered);
+    ok(size !== null, `the popup must render to a PNG: ${rendered}`);
+    ok(size[1] === "360", `at the width it is built for, got ${rendered}`);
+    ok(
+      Number(size[2]) >= 200 && Number(size[2]) <= 480,
+      `and a height that fits its contents, not a fixed one: ${rendered}`,
+    );
+    const bytes = await readFile(png);
+    ok(bytes.length > 1000, "the PNG must have something in it, not be an empty frame");
+    // Straight out of the IHDR chunk: the file really is the size it claimed,
+    // at the display's scale (the rep is retina-aware, so 2x here).
+    const scale = bytes.readUInt32BE(16) / Number(size[1]);
+    ok(scale === 1 || scale === 2, `the PNG must be a whole scale of that size, got ${scale}`);
+    ok(
+      bytes.readUInt32BE(20) === Number(size[2]) * scale,
+      `and both axes at the same scale: ${bytes.readUInt32BE(16)}x${bytes.readUInt32BE(20)}`,
+    );
+    console.log(`menubar: the detail popup renders to a ${size[1]}x${size[2]} PNG`);
+
+    // The two states a person actually saw go wrong: a slow first start has to
+    // look slow — "opening…" after a minute reads as a hang — and a failure has
+    // to look failed rather than keep spinning.
+    // Fresh clock: the elapsed time is `now - at`, and the shared `now` was
+    // captured before this line, which would make "48s" come out as "47s".
+    await writeState(
+      buildMenubarState({
+        ...swiftArgs,
+        preview: noJumpPreview,
+        now: Date.now(),
+        opening: { key: "claude:/tmp/a.jsonl", at: Date.now() - 48000 },
+      }),
+    );
+    const slow = await dumpWindow();
+    ok(
+      slow.includes("STATUS 正在打开… 已 48s"),
       `a slow start must say how slow, not "a few seconds":\n${slow}`,
     );
-    ok(slow.includes("SENDENABLED 0"), `and the reply field must be unusable until there is a conversation:\n${slow}`);
-    ok(slow.includes("RETRYENABLED 0"), `with retry held back while it is genuinely still going:\n${slow}`);
-    ok(slow.includes("PERMVISIBLE 0"), `and no decision row to answer yet:\n${slow}`);
+    ok(slow.includes("OPEN 1 在 cmux 中打开 disabled"), `and hold the button back while it is genuinely still going:\n${slow}`);
 
-    await writeFile(
-      paths.state,
-      JSON.stringify({
-        ...swiftState,
-        chats: [],
-        opening: null,
+    await writeState(
+      buildMenubarState({
+        ...swiftArgs,
+        preview: noJumpPreview,
         failures: [{ key: "claude:/tmp/a.jsonl", message: "npx exited with code 1", at: Date.now() }],
       }),
-      "utf8",
     );
-    const broken = (await execFileAsync(paths.binary, ["--dir", dir, "--dump-window"])).stdout;
+    const broken = await dumpWindow();
     ok(
       broken.includes("STATUS 打开失败：npx exited with code 1"),
-      `a failed start must say why, not keep spinning:\n${broken}`,
+      `a failed open must say why, not keep spinning:\n${broken}`,
     );
-    ok(broken.includes("RETRYENABLED 1"), `and offer to try again:\n${broken}`);
-    const brokenMenu = (await execFileAsync(paths.binary, ["--dir", dir, "--dump"])).stdout;
-    ok(brokenMenu.includes("打开失败"), `the menu row must say it too:\n${brokenMenu}`);
-    console.log("menubar: the window says how slow a start is, and says when it failed");
+    ok(broken.includes("TITLE a session"), `and still name the session it is about:\n${broken}`);
+    ok(broken.includes("OPEN 1 在 cmux 中打开 enabled"), `with the button usable again, so retrying is possible:\n${broken}`);
+    const brokenMenu = await dumpMenu();
+    ok(brokenMenu.includes("打开失败"), `the menu row must say it too, not only the popup:\n${brokenMenu}`);
+
+    // And the other half of that rule: a session with nowhere to go gets no jump,
+    // because one that cannot happen must not look like an action.
+    await writeState(
+      buildMenubarState({
+        ...swiftArgs,
+        preview: { ...PREVIEW, sessions: PREVIEW.sessions.map((session) => ({ ...session, jump: null })) },
+        failures: [{ key: "claude:/tmp/a.jsonl", message: "npx exited with code 1", at: Date.now() }],
+      }),
+    );
+    const noJump = await dumpWindow();
+    ok(noJump.includes("JUMP 0 "), `a session with nowhere to go must offer no jump at all:\n${noJump}`);
+    ok(noJump.includes("OPEN 1 在 cmux 中打开"), `and the open button is still the way in:\n${noJump}`);
+
+    // The transport's *word* follows the machine: "在 cmux 中打开" where cmux can
+    // be the window, and the honest "在终端里继续" where it cannot.
+    const openable = {
+      ...swiftArgs,
+      preview: { ...PREVIEW, sessions: PREVIEW.sessions.map((session) => ({ ...session, jump: null, canOpen: true })) },
+      failures: [{ key: "claude:/tmp/a.jsonl", message: "npx exited with code 1", at: Date.now() }],
+    };
+    await writeState(buildMenubarState(openable));
+    const withCmux = await dumpWindow();
+    ok(
+      withCmux.includes("OPEN 1 在 cmux 中打开 enabled"),
+      `a session that can be opened must say where it opens:\n${withCmux}`,
+    );
+    ok(withCmux.includes("JUMP 0 "), `and must not claim a window it does not have:\n${withCmux}`);
+
+    await writeState(buildMenubarState({ ...openable, preview: { ...openable.preview, cmux: false } }));
+    const withoutCmux = await dumpWindow();
+    ok(
+      withoutCmux.includes("OPEN 1 在终端里继续 enabled"),
+      `without cmux the same command is a terminal, and the button must say so:\n${withoutCmux}`,
+    );
+
+    // A long reason must be *readable*, not cut off at one line. Only a render can
+    // say so: the dump prints the string either way. The short reason above is the
+    // baseline — the same surface with a sentence instead of a phrase must come
+    // out taller, which is what "it wrapped instead of truncating" means.
+    const shortPng = join(dir, "broken-short.png");
+    const shortSize = /RENDER \d+x(\d+)/.exec(
+      (await execFileAsync(paths.binary, ["--dir", dir, "--render", shortPng])).stdout,
+    );
+    // A real failure this plugin showed on screen, verbatim: the point of the
+    // check is a sentence with a session id in it, which is what actually arrives.
+    const longMessage =
+      'resume failed for session "session-613d9857-d16c-4e40-b444-bc9b7ec2dec7": RemoteError: Unknown agent preset: codex';
+    await writeState(
+      buildMenubarState({
+        ...swiftArgs,
+        failures: [{ key: "claude:/tmp/a.jsonl", message: longMessage, at: Date.now() }],
+      }),
+    );
+    const longPng = join(dir, "broken-long.png");
+    const longSize = /RENDER \d+x(\d+)/.exec(
+      (await execFileAsync(paths.binary, ["--dir", dir, "--render", longPng])).stdout,
+    );
+    ok(shortSize !== null && longSize !== null, "both failure states must render");
+    ok(
+      Number(longSize[1]) > Number(shortSize[1]),
+      `a sentence-long reason must wrap and grow the surface, not truncate: ${shortSize[1]} vs ${longSize[1]}`,
+    );
+    // And the whole reason reaches the status line: a shortened one would hide the
+    // session id, which is the part a person needs to act on it.
+    const longDump = await dumpWindow();
+    ok(
+      longDump.includes(`STATUS 打开失败：${longMessage}`),
+      `the whole reason must reach the label, not a shortened one:\n${longDump}`,
+    );
+    console.log("menubar: the popover says how slow a start is, and says when it failed");
   }
 }
 

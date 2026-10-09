@@ -29,7 +29,9 @@ const execFileAsync = promisify(execFile);
 import { shq, bracketed, unwrapBracketed, sshExec } from "../ssh.js";
 import { createRemoteStore, parseGnuStatTime, parseRemoteStat } from "../store.js";
 import { createRemoteHost, localHost, parseProcesses } from "../host.js";
-import { probeEnvironment } from "../environments.js";
+import { LOCAL_ENVIRONMENT, probeEnvironment } from "../environments.js";
+import { openWaysFor } from "../ways.js";
+import dshAdapter from "../sources/dsh.js";
 
 let checks = 0;
 function check(condition, message) {
@@ -348,6 +350,52 @@ check(
   "and the resource columns come back populated, not as nulls",
 );
 
+/* ---------------------------------------------------------------- *
+ * 3b. A remote terminal's own command
+ * ---------------------------------------------------------------- */
+// The terminal route is a second, older spelling of "run something over there":
+// an `ssh -t` whose command is a *nested* login shell. Nested quoting is exactly
+// where a hand-built command goes wrong, so it is handed to a real shell and the
+// fake ssh reports what arrived rather than being read by eye.
+{
+  const logged = join(remoteHome, "ssh-bin.log");
+  await writeFile(logged, "", "utf8");
+  const previous = process.env.FAKE_SSH_LOG;
+  const previousDry = process.env.FAKE_SSH_DRY;
+  process.env.FAKE_SSH_LOG = logged;
+  process.env.FAKE_SSH_DRY = "1";
+
+  const invocation = remoteHost.invocation("claude --resume 0f2e", { cwd: "/srv/app" });
+  await execFileAsync("sh", ["-c", invocation.command]);
+  const args = (await readFile(logged, "utf8")).split("\n").filter((line) => line.startsWith("arg=")).map((line) => line.slice(4));
+  const inner = args[args.length - 1];
+  check(inner.startsWith(`exec "$SHELL" -lic `), `the terminal starts from a login shell: ${inner}`);
+  check(
+    inner.includes("cd ") && inner.indexOf("cd ") < inner.indexOf("exec claude"),
+    `and cd-s into the workspace, on the far side: ${inner}`,
+  );
+  check(inner.includes("/srv/app"), `naming the remote workspace: ${inner}`);
+  check(inner.includes("exec claude --resume 0f2e"), "with the command intact at the end");
+  check(args.includes("-t"), "an ssh with a tty, because this one is for a person to look at");
+
+  // A command with no workspace still runs, and one with a hostile workspace path
+  // never reaches the local shell unquoted.
+  const bare = remoteHost.invocation("claude");
+  check(bare.command.includes("ssh -t"), `a terminal with no cwd still opens: ${bare.command}`);
+  check(!bare.command.includes("cd "), `and does not cd anywhere: ${bare.command}`);
+
+  // The plain command route is unchanged: one quoted word, no prefix.
+  await writeFile(logged, "", "utf8");
+  await remoteHost.exec("echo hello", { timeoutMs: 5000 });
+  const plainArgs = (await readFile(logged, "utf8")).split("\n").filter((line) => line.startsWith("arg=")).map((line) => line.slice(4));
+  equal(plainArgs[plainArgs.length - 1], "sh -c 'echo hello'", "a remote command is one quoted word, unchanged");
+
+  if (previous === undefined) delete process.env.FAKE_SSH_LOG;
+  else process.env.FAKE_SSH_LOG = previous;
+  if (previousDry === undefined) delete process.env.FAKE_SSH_DRY;
+  else process.env.FAKE_SSH_DRY = previousDry;
+}
+
 const remoteCwd = await remoteHost.cwdOf(process.pid);
 equal(remoteCwd, process.cwd(), "a process's directory can be asked of the far side");
 equal(await remoteHost.cwdOf(999999), null, "and a pid that is not there is null, not an error");
@@ -366,6 +414,8 @@ equal(probe.home, remoteHome, "the probe reads $HOME from the far side");
 check(probe.agents.includes("claude"), `the probe must find the claude store: ${JSON.stringify(probe.agents)}`);
 check(probe.agents.includes("codex"), "the probe must find the codex store");
 check(!probe.agents.includes("pi"), "the probe must not invent a store that is not there");
+
+check(probe.runtimes === undefined, "the probe answers about stores, not about what a machine can run");
 
 /* ---------------------------------------------------------------- *
  * 5. Dialects that need a *second* file
@@ -542,6 +592,33 @@ equal(dsh.title, "REMOTE_DSH_TITLE", "the frames store decoded, which needs the 
 equal(dsh.cwd, "/home/zakl/proj/delta", "the dsh header's cwd survived the round trip");
 equal(dsh.messages, 1, "and its turns were parsed");
 
+// A session that belongs to an application on the *other* machine has no terminal
+// here to be resumed in, and this is where the panel used to offer one anyway:
+// clicking it came back, in English, with "a DSH session on <machine> belongs to
+// that machine's own DSH". A row must not offer what it cannot do — and it has to
+// *say* which half is missing, in facts, so the surface can word it.
+check(
+  (dsh.ways ?? []).length === 0,
+  `a remote DSH row can offer nothing here: ${JSON.stringify(dsh.ways)}`,
+);
+equal(dsh.blocked?.clientOwned, true, "and the reason names the half that is missing: the application that owns it");
+equal(dsh.blocked?.remote, true, "on another machine, where there is no window of its own");
+check(dsh.blocked?.chat === undefined, "with no second half to explain: there is no server to start any more");
+
+// A local DSH row keeps the terminal way, which there is the hand-off to the DSH
+// window that owns the session — a real place to go.
+const localDshWays = openWaysFor(dshAdapter, dsh, { remote: false }).map((way) => way.id);
+check(localDshWays.includes("terminal"), `a local DSH row can be handed to the DSH window: ${JSON.stringify(localDshWays)}`);
+check(localDshWays.length === 1, "and there is nothing else to offer it");
+
+// The refusal the op gives if a surface asks anyway has to be worth reading too.
+const refusedOpen = await call({ op: "open", key: dsh.key });
+check(refusedOpen.body.kind === "manual", `opening it there is still refused: ${JSON.stringify(refusedOpen.body)}`);
+check(
+  /不能在这里用终端续接/.test(String(refusedOpen.body.reason)),
+  `with a sentence rather than an internal one: ${refusedOpen.body.reason}`,
+);
+
 // The config viewer reads the remote machine's files through the same store.
 const remoteConfig = await call({ op: "config", action: "list" });
 check(remoteConfig.body.ok === true, "config listing must work on the remote");
@@ -602,8 +679,8 @@ check(opened.body.ok === true, `the open op must answer: ${JSON.stringify(opened
 equal(opened.body.kind, "manual", "a remote DSH session is not opened through this machine");
 equal(opened.body.command, null, "and no local command is offered for it");
 check(
-  /belongs to that machine/.test(opened.body.reason ?? ""),
-  `the reason must be specific: ${opened.body.reason}`,
+  /属于 Fake remote 上的 DSH 自己/.test(opened.body.reason ?? ""),
+  `the reason must be specific — and readable, since a person is the one who reads it: ${opened.body.reason}`,
 );
 check(
   !/uiWorkspace|workspace registry|unavailable/.test(opened.body.reason ?? ""),

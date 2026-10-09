@@ -68,6 +68,17 @@ root    :  session_id=019ed32f…  id=019ed32f…
 
 已完成：宿主 `reference` op + 行右侧引用按钮（DSH 走原生 mention，其余走 `@` + `adapter.sessionFile(card).path`）。
 
+**2026-10-08 修正**：上一版两个毛病都在这条线上——① `@` 按钮对 DSH 插的是 `@[label](dsh-session:…)` 纯文本（插件只有 `insertText`，拿不到 chip API），看得见点不动、路径也没进 prompt；② 拖拽载荷是转录 `File`，而合成 `File` 的路径永远是空的，所以拖进去只有一张**文件名** chip，agent 拿到的是二手导出。用户的原话（第八轮 seq 4802）本来就是「拖动本质是拖动会话文件……然后自动补充后面 prompt，引用 xxx agent 的 xxx 会话，你来继续推进工作」。
+
+现在：宿主 `handoff` op（↔ `sessionFile` 契约，**不落盘**）返回 `{ path, text: @path, prompt }`，`@` 按钮与拖拽共用同一个载荷；拖拽不再挂 `File`。DSH 指到会话自己的帧目录，其余指到各自 jsonl/库；预取失败时 `dragstart` 用 `card.file` 现拼 `@path`（不再有 `history still loading` 占位符）。`preview.mjs` 新增 `handoff` 两条断言（dsh 目录 / pi 文件），`render.mjs` 的拖拽断言改为「载荷必须引用存储、不得带 File」。
+
+**2026-10-09 再修正**——「点击 at 无反应」是**两个叠在一起的 bug**，都不是设计问题：
+
+1. **`onReference` 根本没绑定**：`SessionRow` 的 props 解构里从来没有 `onReference`，而按钮的 `onClick` 写的是 `run(() => onReference(card))`。这是一个**半成品补丁**——调用点（`h(SessionRow, { onReference, … })`）和定义（`makeHubBody` 里的 `React.useCallback`）都加了，唯独函数签名漏了，于是点击时抛 `ReferenceError: onReference is not defined`。已补进解构。
+2. **`insertText` 的返回值读法会静默失败**：老代码 `actions.insertText(text, span) === true`，而 `insertText` 返回的是 **thenable**（`insertAsyncText` 包了一层），`=== true` 恒假 → 每次都走 `setDraft` 整段替换；草稿为空时看起来就像「什么都没发生」。现在 `insertIntoDraft` 按形态判断（`true` / thenable 都算接受），拒绝时**重试一次新 span**，再退化成整段替换，并返回 `"caret" | "replaced" | "refused"`；`refused` 时把文本原样弹出来让人能直接复制（`insertRefused`），不再静默吞掉。
+
+`render.mjs` 为这两条加了**会失败的回归**：用会拒绝 / 会返回 promise / 会接受的三种 composer stub 驱动真实的 `@` 按钮，断言重试次数、是否整段替换、载荷里必须带 `@` 引用。第 1 条 bug 正是这个测试抓出来的。
+
 仍未做：实时视图的详情面板里还没有引用按钮（行上已有）。
 ---
 
@@ -112,7 +123,7 @@ spool 时走它；而 `hook.mjs` 当时**只认 `DSH_HOME`**——于是把插�
 - [ ] 顺带确认：环境状态是否在**激活时**被读一次并缓存——若是，测试必须在 import 之前
       设好 `DSH_SESSION_HUB_HOME`（`preview.mjs` 目前是 import 之后才设）
 
-## 4d. ACP：把自己从「观察者」变成「运行时」（**内核已完成**）
+## 4d. ACP：把自己从「观察者」变成「运行时」（**内核已完成**，但**已被第 12 节整体移除**）
 
 `acp.js` 已落地：JSON-RPC over stdio、v1 方法名与请求体**逐条取自官方 meta.json /
 schema.json**、流式 `session/update`、`session/request_permission` 走注入的应答者、
@@ -271,6 +282,280 @@ schema.json**、流式 `session/update`、`session/request_permission` 走注入
 **剩余（需要你）**：
 
 - [ ] **在真机上点一次**：cmux 只接受它自己启动的进程连 socket，所以从开发 shell 里发不出任何一条 cmux 命令——三层分支只有假 CLI 验过。要看的：点「在 cmux 继续」是不是**聚焦/加 tab**而不是再开一个 workspace；同项目第二个会话是否落在同一个 workspace；远端那条的名字是不是 `<别名>@<项目>`；以及**普通终端不再被顺手唤起**。
+
+---
+
+## 7. ACP 起不来时面板上写的是 `HTTP 500`（**已修**，但这条路**已被第 12 节整体移除**）
+
+**怎么发现的**：在 215 那台机器上点一条 codex 会话的「跟它对话」，弹出的是 `失败: session-hub chat: HTTP 500`。
+
+**根因（实测，不是推测）**：215 上**没有 Node**——`node`/`npm`/`npx`/`bun` 全无，只有 `~/.local/bin/codex`（原生二进制 `0.156.1`）。而 codex 的 ACP server 是 JS 包（`npx -y --package=@agentclientprotocol/codex-acp@2.1.1 codex-acp`），所以远端 `sh: npx: command not found` → 退出 127 → 握手等一个已经死掉的进程 → 异常从 op 直穿到路由。
+
+**三层都被挡住，所以真话一句都没露出来**：
+
+1. `chat` op 没接住这个异常（它不是服务器故障，是一个正常答案）；
+2. 路由的兜底把任何异常写成 `{ok:false, error}` + `500`；
+3. 客户端**只看状态码**，`!response.ok` 就抛 `HTTP 500`，body 里的原因直接丢掉。
+
+**已完成**：
+
+- [x] **op 把「起不来」当答案**：`openAcpChat` 外面包一层，返回 `{ok:false, error}`，错误信息 = agent 自己的最后一句 stderr + **试过的命令**（`… during initialize — tried: npx -y --package=… codex-acp`）。`openAcpChat` 已经停掉了 agent，op 侧无需再清。
+- [x] **客户端在失败状态码下也读 body**：`body.error` 优先于 `HTTP <status>`。**这一条对旧 Host 也立刻生效**——不用重启，刷新页面就能看到真话。
+- [x] **顺手修掉空会话后遗症**：`openAcpChat` 原来在握手**之前**就 `sessions.create`，于是每一次失败的点击都在 workspace 注册表里留一条空会话（连点两次两条）。现在握手先走、session 后建（`initialize` 不发通知，所以 update handler 挪到它之后注册不会漏事件）。`test/chat-op.mjs` 新增一条「起不来」的拒绝用例，钉住 `ok:false`、原因原话、试过的命令、以及 `created.length` 不变（836 条断言）。
+- [x] `test/render.mjs` 新增一条：宿主用 `500` + `{ok:false, error}` 回答时，对话框里显示的是那句话而**不是** `HTTP 500`。
+- [x] `reportChatProblem` 的措辞改成 `session-hub: <key>: <原因>`——它同时接「读通知失败」和「起不来」，原来一律写成「could not render an ACP update」，会把读的人引到错的地方。
+- [x] README 新增「server 的运行时是那台机器的事」一节，含 215 的实测输出与那句话的原文。
+
+**剩余（需要你）**：
+
+- [ ] **215 上 codex 的 chat 依然不可用，这是事实而不是待修**：那台机器没有 JS 运行时，`codex-acp` 这座桥就起不来，而 `codex` 自己只有 `app-server`（OpenAI 的协议，不是 ACP）。那台机器上能用的是**「在终端里继续」**（`codex resume <id>`）。**但现在已经不会再提供那一项了**（见第 8 节）：那台机器探针答 `runtimes` 里没有 `npx`，行上就没有 chat 这一方式。
+
+---
+
+## 8. 「点之前就答能不能聊」：`canAcp` + 探针报 `runtimes`（**代码与自动化验收已完成**，但**已被第 12 节整体移除**）
+
+第 7 节修的是**失败时说实话**；更好的答案是**不把做不到的摆出来**。这两件事需要两种知识，所以拆成两处：`acp`（adapter 说跑什么）与 `canAcp`（adapter 说那台机器跑不跑得起来），而**事实**（那台机器有什么）由环境探针带回来。
+
+**已完成**：
+
+- [x] **探针同一次 ssh 多问一句**：`KNOWN_RUNTIMES = node npx bun bunx pnpm`，一条 `for r in …; do command -v "$r" …; done` 的 shell 行；本机走**同一条行**（`localRuntimes()`，带 TTL 缓存），所以两头问的是同一个问题、答案不会漂。远端解析 `runtime=` 行进 `probe.runtimes`；本机进 `host.runtimes`（`setLocalRuntimes`，切回本机时重问一次）。
+- [x] **`runtimeCheck(runtimes, "npx")` 三种答案**（`shared.js`）：`true` / **字符串原因**（原样给人看）/ **`undefined` = 没人看过 → 照常提供**。最后一条是刻意的：「没探过」就藏掉一个能用的功能，比提供一个可能失败的要糟——失败现在带原因，而少掉的那一行什么都不带。adapter 没声明 `canAcp` 时同理（opencode 没有 server；更早的第三方 adapter）。
+- [x] **一个判据三处用**（`index.js` 的 `acpVerdict`）：行上有哪些方式（`openWaysFor(adapter, card, {canAcp})`）、菜单栏那一行能不能点、以及 `chat` op 自己（早退 `{ok:false, error: <那句原因>}`）。`HOST_SERVICES` 暴露 `acpVerdict`；`DSH_SESSION_HUB_ACP` 覆盖生效时一律放行（那是人自己指的 server，声明里「需要 npx」描述的对象已经不是它）。
+- [x] **contract 校验**：`canAcp` 必须是函数、且必须有 `acp` 才有意义（没有 `acp` 的 `canAcp` 是接线错误，加载时就报出来）。
+- [x] `test/chat-op.mjs`：三种状态、四家 adapter 的 `canAcp`、`openWaysFor` 隐藏/保留 chat 方式、以及**把 `runtimes` 换成没有 `npx` 之后**那行不再有 chat 方式且 op 带着原因拒绝（862 条断言）。`test/remote.mjs`：探针（远端假 ssh 在本机跑）与本机探针都必须报出 `node`（149 条断言）。
+- [x] README 新增「『能不能聊』要在点之前答」一节，并修掉菜单表里一条过期的话（「不能回复的 agent 比如 DSH 自己」——DSH 现在**有** ACP 声明）。
+
+**待你确认**：真机上那台没有 Node 的机器（215）现在**不再显示** chat 这一项，只剩「在终端里继续」。这是这次改动的目的，但它改变了你看到的东西，值得看一眼确认是想要的。
+
+---
+
+## 9. 快捷回复：从浮窗改成贴着菜单栏图标的气泡（**代码与自动化验收已完成**；气泡本身**已被第 12 节换成「会话详情弹窗」**）
+
+**怎么发现的**：你给的截图里菜单栏那个快捷回复一直卡在「正在打开对话…」，也发不出信息、看不到内容，而且嫌它丑、不想让它单独弹窗。
+
+**两个根因，一个是 bug 一个是设计**：
+
+1. **卡在「正在打开对话…」**：`menubar.js` 把「op 回了一个 `{ok:false}`」当成成功——`chat-open` 的答案里 `ok === false` 时它只在 `failures` 外轻轻略过。所以一个**起不来**的对话永远停在 opening，既不报错也不重试。（这也是第 7 节那个 500 的另一半：同一个失败在面板上是 `HTTP 500`、在菜单栏上是永远转圈。）
+2. **它是个 `NSPanel`**：第二个窗口、自带标题栏、居中、置顶、可缩放——为了回一句话要去找、去拖、去关。你选的形态是**贴着图标的气泡**。
+
+**已完成**：
+
+- [x] **op 说「不」就是失败**：`startConversation` 里 `result?.ok === false` → 写进 `failures` 并把原因发布到菜单（`打开失败：<原因>`），不是当成成功。`test/menubar.mjs` 的假 dispatcher 多一个 `refused:` 用例，断言原因**逐字**出现在快照里、`opening` 为 null。
+- [x] **改成 `NSPopover`**（`.transient`，挂在 `statusItem.button` 上）：没有标题栏/关闭按钮，点别处或 Esc 就消失。类名 `ConversationWindow` → `ConversationPopover`。
+- [x] **重画**：转录变成**每人一发的气泡**（人在右、accent 底色；agent 在左；工具调用是等宽小灰块），空对话写「还没有内容 — 它说话时会出现在这里」；**高度跟着内容走**（转录区 160–320pt），短对话不再留三分之一空白；来新回答时跟着长高。
+- [x] **`--render <png>`（新）**：把气泡**离屏画成一张 PNG**，不弹窗。`--dump-window` 只能证明控件在、字对；只有画出来才能证明**装它们的那个东西有尺寸**。这个开关一次找出四个布局 bug：① 标题和决定行被推到右边（窄行的位置在 `alignment = .width` 下是未定的，布局引擎选了 trailing）；② agent 的回答底色 `controlBackgroundColor` 在浅色模式下**等于气泡自己的背景**，看起来像没有气泡；③ 占位文字被裁掉（它被放在 document 坐标 24pt 处，而 document 只有 8pt 高）；④ 固定 440pt 高度留下大片空白。四个都修了，并把「宽度钉死」的原因写在代码里。
+- [x] `test/menubar.mjs`：断言 `POPOVER 1 transient`、每个气泡的原文（从**建出来的 view 上读回来**）、空态占位可见，以及 `--render` 出的 PNG 尺寸（点数与像素，含 retina 倍数）非空。
+- [x] README 的「快速回复气泡」一节重写，并加了 `--render` 的说明。
+
+**真机第一眼之后的两处修正**（你给的截图里气泡已经出来了，但写着 `打开失败：Invalid request: This Codex session is in use by ano…`）：
+
+- [x] **原因是整句话，不是一行**：状态行改成最多四行 + tooltip 放全文。同一段 codex 的话从 14pt 一行变成 42pt 三行（离屏量出来的：`.byTruncatingTail` 在 `NSTextField` 上就是一行，要 `cell.wraps` + `cell.truncatesLastVisibleLine` 才会换行，而设 `wraps` 会重置 `lineBreakMode`）。
+- [x] **标题写清是哪条会话**：打开失败时没有 `chat` 对象，原来标题只能是「会话」；现在从会话行取名字（截图那一条会显示「修复登录超时」而不是「会话」）。
+- [x] `test/menubar.mjs` 加两条：失败态的 `TITLE` 必须是那条会话的名字；**长原因必须让气泡变高**（同一状态短/长两次 `--render` 比高度——dump 只能证明字符串在，只有渲染能证明它**看得见**）。
+
+**剩余（需要你）**：
+
+- [ ] **重启 DSH 才能看到**：Swift 那半边是宿主在启动时用 `swiftc` 编译并 spawn 的子进程，所以现在跑着的还是旧二进制（旧浮窗）。重启后第一次启动会重编译（源文件比二进制新），菜单栏图标点一条会话就是新气泡。
+- [ ] **真机看一眼**：气泡的位置/大小是否合适、气泡颜色在深色模式下是否还看得清、输入框回车是否直接发送（`NSApp.activate` + `makeFirstResponder` 在真机上才能验）。
+
+---
+
+## 10. 正在跑的会话怎么办 → `跳到它的窗口`（**代码与自动化验收已完成**，重启 DSH 后可见）
+
+**你问的**：「正在跑也能快捷回复吧」。
+
+**追到根上的答案（真机进程表读出来的，不是猜的）**：你点的那条 codex 会话**不能**被第二个客户端接管，而且**不是插件的锅**：
+
+```
+35169  /Applications/ChatGPT.app/…/CodexCLI.app/…/codex app-server --listen stdio://
+       父进程：ChatGPT.app/Contents/Resources/cua_node/bin/node_repl
+```
+
+持有者是 **ChatGPT.app 内置的 Codex**，它的接口是一条 `stdio` 管道、归 ChatGPT.app 所有——没有窗口可以输入、没有 socket 可以连，codex 自己也明确拒绝第二个客户端（`in use by another Codex client … Close the session there or quit that client`）。同一份进程表还顺手澄清了两件事：
+
+- `claude` 那条“正在跑”的会话（pid 35039 `claude-agent-acp`、35042 `claude --resume`）其实是**我们自己开的 ACP 子进程**，不是别人占着它——所以「正在跑就不提供对话入口」这条路是错的，它会把刚打开的那条对话的入口也一起藏掉。
+- 因此有价值的不是“抢写入权”，而是**回到那个已经有它的窗口**。
+
+**已完成**：
+
+- [x] 会话的实时状态多一个 `jump`，**先问清楚去哪、再让你点**：按钮上的字是目的地（`跳到 ChatGPT` / `跳到 work_tree_dev`）。两个判据：① cmux 自己的 session 记录（**按 pid 或按 `<agent>:<sessionId>`**）→ `cmux select-workspace`；② 宿主 app bundle（沿 `ps -eo pid=,ppid=,args=` 往上走，**最外层** `.app` 赢）→ `open -a <App>`。
+- [x] **`pid` 只在本机有意义**：按 pid 匹配 cmux 记录只在本机做（远端拿对面的 pid 去比本机 cmux 记录会切错 tab），远端的进程家族树根本不会被问。
+- [x] `open {via:"focus"}` **什么都不启动**——没有终端、没有 resume（给活着的会话再起一份是唯一不能有的结果）；无处可去时返回 `focus-unavailable` + 原因，**且一个命令都不跑**。
+- [x] 面板「打开方式」里 `focus` 排第一；菜单栏气泡里它自己占一行、就在失败原因下面，**失败态里其它控件全禁用、只有这一颗必须可点**。
+- [x] `test/focus.mjs`（新，脚本化的 ps / 家族树 / cmux / 一个假 `open` 记 argv）：按 pid 与按 session id 两种匹配、app 回落、无处可去时日志为空、以及假远端「不许问家族树」。
+- [x] `test/menubar.mjs` 加 `session-focus` 命令校验与 op 映射（→ `open` + `via:"focus"`）、`buildMenubarState` 带 `jump`、`JUMP 1 跳到 ChatGPT enabled`（失败态里可点）与 `JUMP 0`（无目的地时按钮消失）。
+- [x] README 新增「正在跑的会话：`跳到它的窗口`」一节，含那段进程表证据。
+- [x] **（追加，看到气泡截图后）同一行加「在 cmux 中打开」**：发的是面板「在终端里继续」那一个 op（`open {via:"terminal"}`），两边同一条阶梯（cmux 里有这个项目的工作区就切过去、没有就开一个并续接）。两个规矩：① **字面跟着机器**——有没有 cmux 由宿主告诉它（`preview.cmux`），没有 cmux 的机器上写「在 cmux 中打开」就是按钮在说谎，所以那台机器上它是「在终端里继续」；② **一个已经跑着的会话只给「跳」不给「开」**（跳得过去说明窗口就在那儿，旁边再放「打开」等于提供「给活着的会话起第二份」），所以这两颗按钮**永远不会同时出现**。
+- [x] 能开出哪些行也由宿主说（`preview.sessions[].canOpen`）：菜单栏没有自己的终端 tab、也不能把会话交给 DSH 窗口，需要这两件事的行（DSH 会话本身、没有 cmux 的远端会话）在气泡里没有这颗按钮——一个完不成的按钮比没有按钮更糟。
+- [x] `session-open` **不占命令通道**（fire-and-forget）：cmux 要启动时最多等 15 秒，让下一次点击排队就与「菜单卡死」无异。`test/menubar.mjs` 用一个永不回答的 `open` 断言随后的环境切换照样被读到——**这条断言是有牙的**：把那个提前返回去掉，它立刻失败（验证过）。
+
+**剩余（需要你）**：
+
+- [ ] **重启 DSH**，然后在气泡里点一次 `跳到 ChatGPT`（你那条 codex 会话）——它应该把 ChatGPT.app 切到前台，而不是再开一个终端。
+- [ ] 重启后点一次 **`在 cmux 中打开`**（截图里那条「你好」）：应该切到 `zakl_jvs` 的 cmux 工作区并在里面续接；没有这个工作区就新开一个。
+- [ ] 真机上在 cmux 里跑一条会话再点一次，确认 `跳到 <项目>` 走的是 `select-workspace`（切到那个工作区、**不新开窗口**）。
+- [ ] 已知的小偏差（不在这次范围内）：我们自己开的 ACP 子进程会被当成“这条会话的进程”，所以一条**开着对话**的会话也会显示 `jump`（切到终端）。根源是 `linkProcesses` 按 cwd 把我们的桥接子进程认成了原会话的进程。
+
+---
+
+## 11. 「dsh不是支持acp吗」→ 一条什么都开不了的会话 + 用 ssh 开起 acp（**已修并真机验过**，但 ACP 那一半**已被第 12 节整体移除**）
+
+**你问的**：在 215 上点一条 DSH 会话的 ▶，得到 `无法在这里打开这条会话： a DSH session on 215 belongs to that machine's own DSH`，然后问「dsh 不是支持 acp 吗」。
+
+**答案是「支持，但那台机器上跑不起来」**，而且有两处真该修：
+
+1. **按钮本来就不该出现。** `clientOwned` 的会话（属于那台机器上的某个应用）在**本机**能交给 DSH 窗口，在**远端**既没有那个窗口、也没有任何 CLI 能把一条 DSH 会话在终端里续起来——所以那一项在远端是**只有一种答案的按钮**。：`openWaysFor` 现在收 `remote`，远端的 `clientOwned` 行不再有 terminal 方式。
+2. **没有方式可给时要说清楚。** 宿主送事实 `card.blocked = {clientOwned, remote, chat}`，话由客户端说（宿主没有语言）：tooltip（不用点）、点下去的那句提示（**不问宿主**——一次往返换来一个「不」正是要取代的死胡同）、实时卡片上的一行「打开方式」。顺带：**恰好只剩一种方式时 ▶ 走的就是那一种**，不再落到宿主的默认计划（只能被对话的行不该回「终端里起不来」）。
+
+**215 的实测**（这就是你截图里那 8 条 DSH 记录）：`node`/`npx`/`bun`/`bunx`/`pnpm`/`dsh` **一个都不在 PATH 上**（login shell 也没有），`~/.local/share/pnpm` 里只剩一个包 store、没有 nodejs；`~/.dsh/sessions` 的文件停在 9 月 29 日。
+
+端到端验过（真的 ssh 到 215，18 条会话）：DSH 行 `ways: []` + `blocked: {clientOwned: true, remote: true, chat: "PATH 上没有 npx，跑不了 agent 服务器"}`，而 op 被绕过时的拒绝也成了人话 `DSH 会话属于 215 上的 DSH 自己，不能在这里用终端续接`。
+
+**然后你说「用ssh 上去开acp」——照做之后发现「一个都没有」是错的：**
+
+```
+$ ssh 215 'ls -la /tmp/node-v24.21.0-linux-x64/bin'
+node  npm  npx        # 便携 Node v24.21.0，解在 /tmp；npx --version → 11.19.0
+```
+
+`npx` 一直都在，**只是不在那台机器的 PATH 上**（没有 rc 提到它，`~/.local/bin` 里只有一个 `codex` 软链）。所以 `command -v` 找不到它是对的，而「那里没有能跑 acp 的东西」是错的。修法是让**机器自己说**：环境多了 `bin` 字段（面板「机器 → 编辑」里的**解释器目录**；绝对路径，前置到那台机器的 PATH），它同时喂给**探测**（`probeScript` 在 `command -v` 之前先 export）和**每一条命令** + **ACP server 的启动**（`acpRemoteCommand`/`sshAcpSpawner`，前缀在 `$SHELL -lc` 里面）。产品自己的路径跑通之后：
+
+```
+probe → reachable: true, runtimes: ["node","npx"]
+list  → 18 条会话，13 条 DSH：ways: ["chat"], blocked: null      ← 现在摆的是「跟它对话」
+启动  → 产品自己的 sshAcpSpawner 发 initialize，3.0 s 拿到 sessionCapabilities:{close,list,resume}
+```
+
+`~/.dsh/session-hub/environment.json` 里 215 已经写好 `bin`（另外三台机器没动）。
+
+- [x] 每个环境可声明 `bin`（`environments.js` 的 config/saved/发布三个来源都会校验并保留绝对路径；相对路径拒绝）；`probeScript` 前置 PATH；`createRemoteHost` 的 `exec`/`processes`/`cwdOf`/`invocation` 全部前置；`acpRemoteCommand`/`sshAcpSpawner` 在登录 shell 内前置（否则「探测说能聊、点了起不来」）；`hosts` op 可保存、`hosts list` 回传（编辑表单能回显）；面板「添加机器」多了这个输入框。
+- [x] 测试：`ssh.mjs` 29→33（声明后那一个远程词是自己拼好的 PATH 前缀版；启动器用的是它；没声明时一个字符不变）；`remote.mjs` 160→169（exec/invocation 的前缀、没声明时原样、探测命令在 `command -v` 之前就有那个目录）；`environments.mjs` 116→120（三个来源都保留 `bin`、相对路径在配置里和面板里都被拒且不会覆盖已存的值）；`imports.mjs` 820→821。19 个套件全绿。
+
+- [x] `shared.js` 的 `runtimeCheck` 说中文（宿主那一半唯一一句 UI 文案；契约「原样拿给人看」不变）。
+- [x] `openWaysFor` 收 `remote`、`index.js` 计算 `card.blocked` 并随 preview 发布、`openOnRemote` 的拒绝改成完整句子。
+- [x] 客户端：`blockedMessage` 组句 + 0 方式时先说话不发 op + 单方式走那一种 + tooltip/实时卡片。
+- [x] 测试：`remote.mjs` 149→160（远端 DSH 行没有 terminal 方式、有的还有 chat；换成没有 npx 的宿主后 `ways: []` 且 `blocked` 齐、op 的拒绝是人话）；`chat-op.mjs` 862→868；`render.mjs` 新增「没有方式的行走 tooltip 说明且**一个 op 都不发**」+ **两份词典 214 个 key 与占位符必须一致**的新不变量。
+
+## 11b. 点下去说「会话被占着」：那台机器上的 `dsh web` 开着它（**已修**，但这条对话路径**已被第 12 节整体移除**）
+
+你在 215 上点「你好」得到的是：`Internal error — session "session-80a11642-…" is already owned by an active write handle — tried: sh -c node --input-type=module -e "process.exit(import.meta.main…`（400 字符，截断，尾巴是个跟失败无关的包装命令）。
+
+**占用者我找到了**，不是陈旧的锁，是那台机器上**一直在跑的 `dsh web`**：
+
+```
+$ ssh 215 'ps -u jiakui.zhang -o pid,lstart,args | grep "[d]sh web"'
+1703370  Tue Sep 29 09:05:24 2026  node …/.bin/dsh web --host 127.0.0.1 --trusted-host 10.0.0.215:8443 --port 3080 --no-open
+$ ssh 215 'fuser -v ~/.dsh/sessions/--home-jiakui.zhang-215workspace--/session-80a11642-…/session.lock'
+                              USER        PID ACCESS COMMAND
+/home/jiakui.zhang/….lock:    jiakui.zhang  1703370 F.... MainThread
+```
+
+它跑在 tmux `dsh-web-lan` 里（9 月 29 日开到现在），并且**把那条会话开着**——所以拒绝是对的，同一个会话不能有两个写者。
+
+修的两件事：
+
+- [x] **这一类被单独认出来**：宿主回 `{ok:false, code:"in-use", environment:"215", error:<一句干净的话>}`，**不拼 `tried:`**（那条命令不是失败的原因）。面板说中文：**「215 上的 DSH 正开着这条会话，而同一个会话不能有两个写者。在那边的 DSH 里关掉它（或退出那个 DSH）再试一次。」** 菜单栏那个窗口说它自己的中文（`menubarFailure`），不再把协议原话丢给用户。
+- [x] **顺手修掉一个更隐蔽的 bug**：这个拒绝是在**握手成功之后**才来的，而视图会话建在握手之后、续接之前——所以每点一次被占着的会话，工作区里就多一条**空会话**（「不握手就不建」只挡住了「起不来」那一类）。现在视图只在 agent **同意续接之后**才建，期间的通知先缓冲（`session/load` 的历史在自己的请求里重放，不能丢）。
+- [x] 真机验过：`open` 2.9 s 后回 `{code:"in-use", environment:"215"}`，`created.length` = **0**。测试：`chat-op.mjs` 868→874（`fake-acp.mjs --resume-in-use` 模拟真机那句话）、`menubar.mjs` 加一条「窗口必须说去哪台机器关掉它，且不能出现 `active write handle` / `tried:`」、`imports.mjs` 820→825；19 个套件全绿。
+
+**你可以怎么办**：在那台机器的 DSH（`http://10.0.0.215:3080`，或 `ssh 215 'tmux kill-session -t dsh-web-lan'`）里把那条会话关掉/退出那个 DSH，再点一次就会进对话。**我没有替你动它**——那是那台机器上正在跑的东西。
+
+## 11c. 切过去还没连完就报 `失败：resolving pro14…`（**已修**）
+
+截图：点 `pro14`，上方「正在连接 pro14…」，下方一行红字 `失败：resolving pro14…`——同一件事两句话，其中一句是错的。
+
+`resolving pro14…` 是宿主写下的**内部标记**（它的唯一职责是：那台机器还没回答时，不许把本机的会话挂在它名下），客户端却把它当失败渲染了（`list` 在探测窗口里被拒 → `hub()` 抛 → 列表正文画成 `失败：…`）。
+
+- [x] 这个拒绝现在带 `code`：`connecting`（还没回答）或 `unreachable`（回答了但连不上）。**话由客户端说**：连接中就用横幅那句「正在连接 pro14…」，正文也说这句，不再有红字。
+- [x] 客户端的 `hub()` 对 `connecting` 会**等那台机器回答再重试一次**（最多 60 秒；实测 `pro14` 大约 28 秒），所以正常情况下用户根本看不到失败——只看到它连上了。
+- [x] 顺手修掉一个更糟的洞：这个护栏原来只在**目录里没写那台机器 home 在哪**时才生效（`resolving …` 就是那样写下的）。像 `pro14uu` 这种自己声明了 `dshHome` 的机器，探测期间护栏**不生效**——读到一半的切换会把本机会话（或一份空的）挂到它名字下面。现在护栏看的是**探测本身**（`checking`），与那个标记无关。
+- [x] 测试：`environments` 120→124（`code === "connecting"` / 答完变 `unreachable`）、`render` 加一段「切换中读到的拒绝不能画成失败，等它答完要自己重试一次（正好两次 `list`）」、`chat-remote` 20→21（这次切换后要等探测答完再读——面板就是这么做的）。
+
+**剩余（需要你）**：
+
+- [ ] 重启 DSH + 刷新页面：切换环境的等待/重试与 `connecting`/`unreachable` 的措辞都在这之后生效。
+- [ ] ~~215 上那 13 条 DSH 行直接摆「跟它对话」~~ —— 这条**不做了**，ACP 那一整套已被第 12 节移除；那台机器上的 `bin`（`/tmp/node-v24.21.0-linux-x64`）与 `dsh web` 的占用因此都不再影响本插件。
+
+---
+
+## 12. ACP 整套移除：回到「cmux + 自动命令 resume」（**已完成**）
+
+**怎么触发的**：在 215 上点一条 DSH 会话，回来的是
+
+```
+resume failed for session "session-613d9857-d16c-4e40-b444-bc9b7ec2dec7": RemoteError: Unknown agent preset: codex (gateway/internal)
+```
+
+这句不是本插件的错误，是**那台机器上的 `dsh` 不认 `codex` 这个 agent preset**。而 ACP 这条路要跑通，需要**每一台机器 × 每一个 agent** 同时成立：机器上有 JS 运行时（`npx`）、agent 的 ACP 包装包能取到并认证、远端 `dsh` 的 preset 与协议版本对得上。任何一环缺失，人看到的都是上面那种内部错误。
+
+**决定**（你的原话）：「好像acp这套机制还是太难做了，适配也很难，全部移除吧，就用cmux + 自动命令resume这套吧」。
+
+**换成了什么**：读存储 → **用 cmux 打开**（这个项目已有 workspace 就聚焦/加 tab，远端新建的按 `<别名>@<项目>` 命名）→ **自动敲那条 resume 命令**；cmux 拒绝时**先问**，绝不偷偷开第二个终端。这条路只依赖**会话记录本身**，不依赖对面机器能跑什么。
+
+菜单栏那半不是删掉，而是把「快捷回复气泡」换成**会话详情弹窗**：标题、代理、项目、目录、PID、运行时长、CPU/内存、模型、最近活动、`resumeCommand`、等待输入（`等确认`）、「正在打开…」、「打开失败：<原因>」，动作只有两个——「在 cmux 中打开」（op `session-open`）与「跳到 <label>」（op `session-focus`），没有按钮时把那句话写在原处。
+
+**删掉的**：
+
+| 位置 | 删掉的东西 |
+| --- | --- |
+| 文件 | `acp.js`、`chat.js`、`view.js`、`ops/chat.js`、`tools/acp-probe.mjs` |
+| adapter | 5 家的 `acp` / `canAcp` 声明与契约校验 |
+| 探针/机器 | `KNOWN_RUNTIMES`、`probe.runtimes`、每台机器的 `bin` 解释器目录（探测的 PATH 前缀、每条命令的前缀、`acpRemoteCommand`/`sshAcpSpawner`、面板输入框） |
+| 宿主 | `shared.js` 的 `runtimeCheck`、`acpVerdict`、`chat-*` 四个 op、`stopAllChats` |
+| 客户端 | composer dock、权限对话框、`.sh-acp-*` 样式、chat 相关词典 key |
+| 菜单栏 | Swift 里的 `Chat*` 类型、气泡视图、菜单里的「对话/已结束的对话」块 |
+| 测试 | `test/{acp,chat,chat-op,chat-remote,fake-acp,view}.mjs` |
+
+**留下的行为（不能回归）**：远端 `clientOwned` 行没有终端方式，`blocked: {clientOwned, remote}` 只送事实、话由客户端说；「打开」优先 cmux、拒绝时先问；恰好一种方式时不再问「选哪个」，一种都没有时点击就地解释、**不发 op**；菜单栏命令只有 `refresh`/`environment`/`session-focus`/`session-open`，`chat-*` 一律按未知拒绝；op 回 `{ok:false}` 也算失败，并且要带上原因。
+
+**测试**：移除后 14 个套件全绿。有数字的几个：`imports` 825→**692**、`environments` 124→**120**、`ssh` 33→**30**、`remote` 169→**162**、`render` 的两份词典 214→**198** key。`menubar` 的 Swift 段改成新契约：`--dump` 读回 `SESSION`/`SESSION2`/`OPEN`/`JUMP`/`BLOCKED`/`ENV`，`--dump-window` 读回 `TITLE`/`STATUS`/`DETAIL`/`OPEN`/`JUMP`/`NOTE`/`POPOVER`，弹窗渲染 **360x275**（只有一行动作时的高度）。
+
+**辅助事实（别重复调研）**：插件**不能**成为顶层 DSH 会话的驱动者——loop 独占 `AgentFactory`（`setFactory` 已注册就抛）、`Agent` 只有 `{id}`、`agent/request` 只换 `LlmConfig` 供不了模型响应、输入框走 `sessionController.prompt`、只有 `subagents.registerProvider` 收得到 prompt。所以「在主输入框打字 → 这条会话回答」从来不是插件能做到的；这也是 ACP 这条路**即使跑通也不会像原生**的原因之一。
+
+**参考**：完整实现留在 git 历史里，移除前的最后一个提交是 `feat: cmux 先定位已有工作区、拒绝时问人，并且能就地停掉一个会话`。判断经过与实测细节也写在插件 README 的「已移除：ACP」一节。
+
+## 13. 阅读器里「还是没有」：应用交给模型的东西必须自己成一轮（**代码与自动化验收已完成**，重启后看一眼）
+
+**怎么触发的**：你贴了一张阅读器的截图——那条 Codex 会话里，你的提问、Codex 的两次回答都在，唯独**「你选了什么」这件事本身看不见**，然后一句「还是没有啊」。
+
+**先说结论（上一轮档案里已经查到的事实）**：那条 rollout 里 payload 是**逐字节在的**——第 112/113 行是一对合成调用 `untrusted_input`（`call_id: visualization_state_780ea4c1…`）与它的输出 `{"path":"…/conversation-ui-demo.html","state":{"project":"coffee","committed":true}}`。看不到的原因**不在记录，在插件**：`buildCodex` 只认 `response_item` + `payload.type === "message"`，这一对是 `function_call`/`function_call_output`，被整条过滤掉了；于是面板里就成了「模型凭空知道你选了什么」。
+
+**三个方向，只有两个进会话**（这是这次顺带确认的边界，别再重复调研）：
+
+| 方向 | 在记录里 | 形态 |
+| --- | --- | --- |
+| 组件/应用 → 模型 | ✅ 逐字节 | 合成 `function_call` + 输出 payload：`{path, state}`（组件状态）或 `{kind, source, text, structuredContent}`（MCP app 消息）；`metadata.user_input_order` 也在 |
+| 工具 → 模型 | ✅ | `custom_tool_call` / `custom_tool_call_output`，`call_id` 对得上 |
+| 宿主 ↔ 组件 RPC、组件 DOM、`privateContent` | ❌ 永远不是会话条目 | 只有**效果**进会话；投递本身是 best-effort（每次 `setWidgetState` 覆盖上一份、每个 (widget, field) 只留最近 100 份、总额 131072 字节），**丢掉的东西连痕迹都没有** |
+
+**改了什么**：
+
+| 位置 | 改动 |
+| --- | --- |
+| `shared.js` | 新增 `appContextHeading(source, at)` → `## App context · <source> · <时间>`（第三种 turn 的标题由这一处拼） |
+| `sources/codex.js` | 认 `untrusted_input` 的调用→输出配对（`call_id` 记住、输出处消费，payload 被截断在 4000 字符内、一行 JSON）；`custom_tool_call` 出一行 `> tool: \`exec\``（与 Claude transcript 同一形状）；`reasoning` 与注入内容照旧不进正文 |
+| `index.js` | `messagesFrom` 认第三种标题，产出 `{role:"context", source, at, text}`；单独一份时间戳只当时间、不当来源；`__test.messagesFrom` 导出给测试 |
+| `client.js` | 阅读器有第三种说话人：标签「应用上下文 · 组件状态 / 应用消息」、自己的圆点色；**不会**被标成「你」，也不会算进 agent 的中间过程；词典 +3 key（两份共 200） |
+| 测试 | 新增 `test/codex.mjs`（22 条：位置、内容、工具只留一行、reasoning/注入不泄、孤立输出与坏 JSON 不炸）；`test/render.mjs` 加了 context fixture 与「不许标成你 / payload 可读 / 两个代码块各归其位」；`test/smoke.mjs` 的独立推导同步学会第三种标题，并用 `__test.messagesFrom` 把规则逐条写在**文本**上（真实会话里可能一条都没有） |
+
+**真实会话上验过**：拿那条 rollout 直接跑 `build()` —— 4207 字符、23 行工具调用、1 条应用上下文，位置正好落在两次回答之间：
+
+```
+## Assistant · 2026-10-08 21:28
+（visualize 指令那一行）
+
+## App context · visualization · 2026-10-08 21:29
+
+```json
+{"path":"/Users/zakl/.codex/visualizations/…/conversation-ui-demo.html","state":{"project":"coffee","committed":true}}
+```
+```
+
+**还没做的**：重启 DSH + 刷新页面（宿主半边与 client.js 都动了），点开那条会话的「阅读这条会话」，确认那一轮在；顺带看 Codex 的 transcript 现在也有了 23 行 `> tool: \`exec\``（以前一行都没有）。
+
+**测试**：15 个套件全绿（`cmux` / `codex` / `delete` / `environments` / `focus` / `imports` / `kill` / `menubar` / `pins` / `preview` / `reload` / `remote` / `render` / `smoke` / `ssh`）。有数字的：`imports` 692→**700**，`remote` 162，`ssh` 30，`render` 词典 **200** key。
+
+---
 
 ---
 

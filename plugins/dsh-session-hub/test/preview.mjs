@@ -298,6 +298,34 @@ try {
 
   console.log(`reference: dsh → ${dshRef.text}`);
 
+  // ---- the hand-off a drag carries ------------------------------------
+  // The drag payload must cite the session's **own store**, not a dumped copy:
+  // that is what lets the agent read the conversation where its agent wrote it.
+  // DSH is the interesting case because its artifact is a directory of frames
+  // rather than one file, and the path must be that directory.
+  const dshHandoff = await call({ op: "handoff", key: card.key });
+  assert.equal(dshHandoff.ok, true, `handoff failed: ${dshHandoff.error}`);
+  assert.ok(
+    typeof dshHandoff.path === "string" && dshHandoff.path.startsWith(join(DSH_ROOT, "")),
+    `a DSH hand-off must cite the session directory: ${dshHandoff.path}`,
+  );
+  assert.equal(dshHandoff.path, dirname(card.file), "and exactly the store the card came from");
+  assert.equal(dshHandoff.text, `@${dshHandoff.path}`, "the reference is the path, in the @ grammar");
+  assert.ok(
+    typeof dshHandoff.prompt === "string" && dshHandoff.prompt.includes(dshHandoff.text),
+    "the prompt must carry the mention the agent follows",
+  );
+  assert.ok(
+    dshHandoff.prompt.includes(dshHandoff.path),
+    "and name the original store, so the agent can reach it without a second guess",
+  );
+  assert.ok(
+    !/\(history still loading/.test(dshHandoff.prompt),
+    "the old loading placeholder must be gone",
+  );
+
+  console.log(`handoff: dsh → ${dshHandoff.text}`);
+
   // ---- a hook report overrides the derivation ------------------------
   // Flags rather than stdin: async `execFile` has no `input` option (that is
   // `execFileSync`), so piping here would silently send nothing.
@@ -393,6 +421,16 @@ try {
   assert.equal(piRef.text, `@${PI_FILE}`, "and cite the session's own artifact path");
   assert.equal(piRef.path, PI_FILE);
   console.log(`reference: pi → ${piRef.text}`);
+
+  // A file-backed agent hands over in exactly the same shape, only the path
+  // differs — so the client never has to branch on the agent.
+  const piHandoff = await call({ op: "handoff", key: piCard.key });
+  assert.equal(piHandoff.ok, true, `handoff failed: ${piHandoff.error}`);
+  assert.equal(piHandoff.path, PI_FILE, "a file-backed agent cites its own file");
+  assert.equal(piHandoff.text, `@${PI_FILE}`, "in the same @ grammar");
+  assert.ok(piHandoff.prompt.includes(piHandoff.text), "and the prompt carries the mention");
+  assert.ok(piHandoff.prompt.includes(PI_FILE), "and names the original store");
+  console.log(`handoff: pi → ${piHandoff.text}`);
 
   // ---- the per-model split -------------------------------------------
   // A session that switched models reports every one of them; the last model

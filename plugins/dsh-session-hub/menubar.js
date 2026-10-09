@@ -9,9 +9,10 @@
  *     can never disagree about what is running.
  *
  *   **consume** `command.json`, which the native helper writes when a menu item
- *     is chosen. The one command that changes anything is an environment switch,
- *     and it goes through the `environment` op, so the choice is persisted and
- *     probed exactly as if it had been made in the panel.
+ *     is chosen. Every command goes through the same op the panel calls — a
+ *     switch is persisted and probed exactly as if it had been made there, and
+ *     opening a session goes through `open`, so cmux-first is decided in one
+ *     place and the menu bar cannot invent a second answer.
  *
  * The native half (`menubar/SessionHubMenuBar.swift`) is built on first use with
  * the system `swiftc` and spawned as a child of the Host process, so it lives and
@@ -44,28 +45,18 @@ export const MENUBAR_SOURCE = join(HERE, "menubar", "SessionHubMenuBar.swift");
  * the panel age together. `commandIntervalMs` is faster because it is the delay
  * a person feels after clicking a machine — and it only reads a tiny file.
  *
- * `chatIntervalMs` only applies while a conversation is open, and it is much
- * faster because it is typed into: a reply that shows up two seconds after the
- * agent stopped talking is the difference between a window and a toy.
  */
 export const MENUBAR_DEFAULTS = {
   enabled: false,
   stateIntervalMs: 2000,
   commandIntervalMs: 500,
-  chatIntervalMs: 800,
 };
-
-/** One message's worth of text on the wire; the window is a view, not an archive. */
-const CHAT_TEXT_LIMIT = 2000;
-
-/** How many trailing lines of a conversation the window renders. */
-const CHAT_LINE_LIMIT = 10;
 
 /**
  * How long a fast command may take before the bridge gives up on it.
  *
- * Everything except `chat-open` answers in well under a second (a switch probes
- * a machine; a turn is already running by the time it is sent). The deadline is
+ * Everything except the window-opening commands answers in well under a second
+ * (a switch probes a machine; a jump hands a URL to the OS). The deadline is
  * not there to be hit — it is there so that a wedged op cannot silently stop the
  * menu bar from reading any further command, which is a failure that looks
  * exactly like a broken menu.
@@ -90,7 +81,6 @@ export function normalizeMenubarConfig(config) {
     enabled: raw.enabled === true,
     stateIntervalMs: boundedInt(raw.stateIntervalMs, MENUBAR_DEFAULTS.stateIntervalMs, 500, 60000),
     commandIntervalMs: boundedInt(raw.commandIntervalMs, MENUBAR_DEFAULTS.commandIntervalMs, 100, 10000),
-    chatIntervalMs: boundedInt(raw.chatIntervalMs, MENUBAR_DEFAULTS.chatIntervalMs, 200, 10000),
   };
 }
 
@@ -115,10 +105,8 @@ export function menubarPaths(dir) {
  * exist as far as the menu is concerned, and a stray large one (a preview's
  * `input` / `output`, say) would be rewritten every two seconds for nothing.
  *
- * Conversations are copied the same way and capped: a window needs the tail of
- * an answer, not every byte of it, and this document is rewritten on a timer.
  */
-export function buildMenubarState({ environments, preview, chats, opening, failures, now = Date.now() }) {
+export function buildMenubarState({ environments, preview, opening, failures, now = Date.now() }) {
   const failed = preview?.ok === false;
   const sessions = (failed ? [] : (preview?.sessions ?? [])).map((session) => ({
     key: session.key ?? null,
@@ -132,13 +120,29 @@ export function buildMenubarState({ environments, preview, chats, opening, failu
     cpuPercent: session.cpuPercent ?? null,
     rssKb: session.rssKb ?? null,
     resumeCommand: session.resumeCommand ?? null,
-    canChat: session.canChat === true,
+    // Where a jump would go, or null. Named rather than boolean because the menu
+    // draws it on a button: "跳到 ChatGPT" is what the person is deciding.
+    jump: session.jump ?? null,
+    // And whether this row can be opened from here at all: the menu bar cannot
+    // hand a session to a DSH window, and it cannot type into its own terminal
+    // tab, so the Host says which rows it can actually finish.
+    canOpen: session.canOpen === true,
+    // Why it cannot, when it cannot, as facts rather than a sentence: the popup
+    // has the language and the Host only has the reason.
+    blocked: session.blocked ?? null,
+    // The rest is what the detail popup shows about a row — a model name is
+    // worth a line, and "when did it last do anything" is the question someone
+    // opening the popup is usually asking.
+    model: session.model ?? null,
+    at: session.at ?? null,
     pending: session.pending ?? null,
   }));
-  const open = openChats(chats);
-  const openKeys = new Set(open.map((chat) => chat.key));
   return {
     version: 1,
+    // Whether cmux is on this machine, which is what decides the *word* on the
+    // open button: "在 cmux 中打开" is a different promise from "在终端里继续",
+    // and only the Host can tell which one it can keep.
+    cmux: preview?.cmux === true,
     generatedAt: now,
     active: environments?.active ?? null,
     environments: environments?.environments ?? [],
@@ -146,74 +150,26 @@ export function buildMenubarState({ environments, preview, chats, opening, failu
     sessions,
     // An unreachable machine is stated, never drawn as an empty one.
     error: failed ? (preview.error ?? "the preview failed") : null,
-    chats: open,
-    // A conversation still coming up, and one that failed to. Without these the
-    // window can only ever say "opening…", which after a minute is not a status
-    // but a lie: the first `npx` of an agent's ACP server really can take that
-    // long, and a failure has to be sayable.
+    // A session being opened right now, and one that failed to open. Without
+    // these the popup can only ever say "opening…", which after a while is not a
+    // status but a lie: cmux can genuinely take seconds to come up, and a
+    // refusal has to be sayable where the click was made.
     opening:
       opening === null || opening === undefined
         ? null
         : { key: opening.key, elapsedMs: Math.max(0, now - opening.at) },
     failures: (failures ?? [])
-      .filter((entry) => entry !== null && entry !== undefined && !openKeys.has(entry.key))
+      .filter((entry) => entry !== null && entry !== undefined)
       .map((entry) => ({ key: entry.key, message: entry.message, at: entry.at })),
   };
-}
-
-/**
- * The open conversations, trimmed for the wire.
- *
- * Nothing here is invented: `messages` is a fold of the view session's own log
- * and `options` are the agent's own, so the window offers exactly what the panel
- * would offer for the same decision.
- */
-export function openChats(chats) {
-  return (Array.isArray(chats) ? chats : []).map((chat) => ({
-    key: chat.key ?? null,
-    title: chat.title ?? null,
-    agent: chat.agent ?? null,
-    agentLabel: chat.agentLabel ?? null,
-    environment: chat.environment ?? null,
-    sessionId: chat.sessionId ?? null,
-    cwd: chat.cwd ?? null,
-    resumeCommand: chat.resumeCommand ?? null,
-    busy: chat.busy === true,
-    messages: (Array.isArray(chat.messages) ? chat.messages : []).slice(-CHAT_LINE_LIMIT).map((message) => ({
-      role: message?.role ?? "assistant",
-      text: truncate(message?.text, CHAT_TEXT_LIMIT),
-    })),
-    pending: (Array.isArray(chat.pending) ? chat.pending : []).map((entry) => ({
-      id: entry?.id ?? null,
-      expiresAt: entry?.expiresAt ?? null,
-      toolCall: {
-        title: entry?.toolCall?.title ?? null,
-        kind: entry?.toolCall?.kind ?? null,
-      },
-      options: (Array.isArray(entry?.options) ? entry.options : [])
-        .filter((option) => typeof option?.optionId === "string")
-        .map((option) => ({
-          optionId: option.optionId,
-          name: option.name ?? option.optionId,
-          kind: option.kind ?? null,
-        })),
-    })),
-  }));
-}
-
-function truncate(text, limit) {
-  const value = typeof text === "string" ? text : "";
-  return value.length <= limit ? value : `${value.slice(0, limit)}…`;
 }
 
 /** What a parsed command must carry, and which actions exist at all. */
 const COMMAND_FIELDS = {
   refresh: [],
   environment: ["id"],
-  "chat-open": ["key"],
-  "chat-stop": ["key"],
-  "chat-prompt": ["key", "text"],
-  "chat-permission": ["key", "id"],
+  "session-focus": ["key"],
+  "session-open": ["key"],
 };
 
 /** A parsed command, or null for anything malformed. */
@@ -229,10 +185,6 @@ export function validMenubarCommand(raw) {
     if (typeof value !== "string" || value === "") return null;
     command[field] = value;
   }
-  // Present but empty is meaningful for exactly one field: answering a decision
-  // with no option id is how a surface says "refuse", and the permission op
-  // already treats it that way. Everywhere else an absent field stays absent.
-  if (raw.action === "chat-permission" && typeof raw.optionId === "string") command.optionId = raw.optionId;
   return command;
 }
 
@@ -362,23 +314,22 @@ export function spawnMenubarHelper(binary, dir, hostPid, paths) {
  * Every command the helper can send, as the op call it becomes.
  *
  * This is the whole bridge surface, and it is deliberately the *same* ops the
- * panel calls: the menu bar is a second client of the ACP mechanism, not a
- * second implementation of it. A missing entry means an action nobody wired,
- * which is better than one nobody can trace.
+ * panel calls: the menu bar is a second client of one mechanism, not a second
+ * implementation of it — which is what makes cmux-first, the remote-SSH ssh, and
+ * the refusal wording identical on both surfaces. A missing entry means an
+ * action nobody wired, which is better than one nobody can trace.
  */
 const COMMAND_OPS = {
   environment: (command) => ({ op: "environment", action: "set", id: command.id }),
   refresh: () => null,
-  "chat-open": (command) => ({ op: "chat", action: "open", key: command.key }),
-  "chat-stop": (command) => ({ op: "chat", action: "stop", key: command.key }),
-  "chat-prompt": (command) => ({ op: "chat", action: "prompt", key: command.key, text: command.text }),
-  "chat-permission": (command) => ({
-    op: "chatPermission",
-    action: "answer",
-    key: command.key,
-    id: command.id,
-    optionId: command.optionId ?? "",
-  }),
+  // Opening a session by its *window* rather than by a transport: this is the
+  // one action that starts nothing, which is what makes it the right answer for
+  // a session whose agent is running and holding its own store.
+  "session-focus": (command) => ({ op: "open", key: command.key, via: "focus" }),
+  // And the transport way, exactly as the panel asks for it: cmux first when it
+  // is there, a terminal otherwise. The Host decides which, the same way it does
+  // for every other surface.
+  "session-open": (command) => ({ op: "open", key: command.key, via: "terminal" }),
 };
 
 /** The op call for one command; null when it needs no call at all. */
@@ -415,19 +366,17 @@ export function startMenubar(ctx, config, deps = {}) {
   let publishing = false;
   let switching = false;
   let lastSeq = 0;
-  /** How many conversations are open, which is what sets the publish cadence. */
-  let openCount = 0;
   /**
-   * A conversation that is being started right now.
+   * A session being opened right now.
    *
-   * Tracked separately from `switching` on purpose. Starting an ACP server can
-   * take minutes the first time (`npx` fetching a package and its whole tree),
-   * and holding the command channel for that long wedges everything behind it —
-   * which is exactly what happened the first time this shipped: one slow open
-   * and no click afterwards was ever read again.
+   * Tracked separately from `switching` on purpose. Bringing up cmux, or an ssh
+   * terminal, can honestly take seconds, and holding the command channel for
+   * that long wedges everything behind it — which is exactly what happened the
+   * first time this shipped: one slow open and no click afterwards was ever read
+   * again. The popup learns the outcome from the snapshot instead.
    */
   let openInFlight = null;
-  /** Conversations that failed to start, by key, until one succeeds. */
+  /** Sessions that failed to open, by key, until one succeeds. */
   const failures = new Map();
 
   const report = (reason) => {
@@ -440,17 +389,11 @@ export function startMenubar(ctx, config, deps = {}) {
     try {
       const environments = typeof environmentInfo === "function" ? environmentInfo() : null;
       const preview = typeof dispatch === "function" ? await dispatch({ op: "preview" }, ctx) : null;
-      // The same ops the panel uses for a live conversation: `read` folds the
-      // view session's own log, so the window cannot disagree with the chat box.
-      const live = typeof dispatch === "function" ? await dispatch({ op: "chat", action: "read" }, ctx) : null;
-      const chats = live?.ok === true ? live.chats : [];
-      openCount = Array.isArray(chats) ? chats.length : 0;
       await writeMenubarState(
         paths,
         buildMenubarState({
           environments,
           preview,
-          chats,
           opening: openInFlight,
           failures: [...failures.values()],
           now: Date.now(),
@@ -475,29 +418,29 @@ export function startMenubar(ctx, config, deps = {}) {
   };
 
   /**
-   * Publish again, sooner while a conversation is open.
+   * Publish again after the interval.
    *
-   * A self-rescheduling timeout rather than an interval, because the right
-   * cadence changes with the state: 2 seconds is fine for a row of numbers, and
-   * far too slow for a reply someone is waiting to read.
+   * A self-rescheduling timeout rather than an interval, so a publish that takes
+   * longer than the period cannot stack up behind itself. Opening a session
+   * publishes immediately when it starts and again when it settles (see
+   * `startOpening`), so the popup never waits out a whole period to change.
    */
   const scheduleState = () => {
     if (stopped) return;
-    const delay = openCount > 0 ? settings.chatIntervalMs : settings.stateIntervalMs;
     stateTimer = setTimeout(() => {
       void publish().then(scheduleState, scheduleState);
-    }, delay);
+    }, settings.stateIntervalMs);
   };
 
   /**
-   * Start a conversation without blocking the command channel.
+   * Open a session without blocking the command channel.
    *
-   * The window learns the outcome from the snapshot, not from this promise, so
+   * The popup learns the outcome from the snapshot, not from this promise, so
    * there is nothing to wait for here. A second click on the same row while it
-   * is coming up is dropped rather than starting a second agent for one
-   * conversation.
+   * is coming up is dropped rather than starting a second window for one
+   * session.
    */
-  const startConversation = (command) => {
+  const startOpening = (command) => {
     if (openInFlight !== null && openInFlight.key === command.key) return;
     const entry = { key: command.key, at: Date.now() };
     openInFlight = entry;
@@ -505,18 +448,48 @@ export function startMenubar(ctx, config, deps = {}) {
     const payload = payloadFor(command);
     const started = payload === null || typeof dispatch !== "function" ? Promise.resolve(null) : dispatch(payload, ctx);
     Promise.resolve(started)
-      .then(() => {
+      .then((result) => {
+        // An op reports an ordinary refusal as `{ok:false, error}` — a cmux that
+        // refused, a session that is gone, a Host with no such row. Only a
+        // *throw* used to count as a failure, so those answers were read as
+        // success: the command was consumed, no window ever appeared, and the
+        // popup sat on "正在打开…" forever with nothing to retry and no reason to
+        // show. A result that says no is a failure too.
+        if (result?.ok === false) {
+          const message = String(result.error ?? "could not open the session");
+          failures.set(command.key, { key: command.key, at: Date.now(), message });
+          report(`menu bar could not open a session: ${message}`);
+          return;
+        }
         failures.delete(command.key);
       })
       .catch((error) => {
         failures.set(command.key, { key: command.key, at: Date.now(), message: String(error?.message ?? error) });
-        report(`menu bar could not open a conversation: ${String(error?.message ?? error)}`);
+        report(`menu bar could not open a session: ${String(error?.message ?? error)}`);
       })
       .finally(() => {
         if (openInFlight === entry) openInFlight = null;
         void publish();
       });
     void publish();
+  };
+
+  /**
+   * Jump to a session's window without blocking the command channel.
+   *
+   * A jump hands a URL to the OS or focuses an application, so it is quick
+   * enough to sit on the command channel — but it is still fire-and-forget: the
+   * window coming to the front *is* the answer, and it takes the focus away from
+   * the popup that asked for it. Only a throw is worth a line in the log.
+   */
+  const openWindow = (command) => {
+    const payload = payloadFor(command);
+    if (payload === null || typeof dispatch !== "function") return;
+    Promise.resolve(dispatch(payload, ctx))
+      .catch((error) => report(`menu bar could not open a session: ${String(error?.message ?? error)}`))
+      .finally(() => {
+        void publish();
+      });
   };
 
   /** Await something, but never longer than this. A wedged command is not an answer. */
@@ -552,10 +525,10 @@ export function startMenubar(ctx, config, deps = {}) {
     if (command.seq <= lastSeq) return;
     lastSeq = command.seq;
 
-    // Opening a conversation is the one slow command, and it is fire-and-forget:
-    // see `startConversation`.
-    if (command.action === "chat-open") {
-      startConversation(command);
+    // Opening a window is the slow command, and it is fire-and-forget: see
+    // `startOpening`.
+    if (command.action === "session-open") {
+      startOpening(command);
       return;
     }
 
