@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "JVS 控制台",
+    "description": "在右侧边栏直接操作 Zakl Agent 仓库：一眼看清 jvs 状态，开关 xy_proxy 跳板机隧道，并一键运行常用 jvs 子命令，输出就显示在面板里。"
+  }
+}

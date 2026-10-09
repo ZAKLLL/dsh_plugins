@@ -18,6 +18,6 @@
 # absolute path, so their node_modules never belongs to this repository.
 plugins/*/node_modules/
 
-# Local-only plugin, deliberately kept out of version control. Installed into
-# the desktop profile by absolute path, so it needs no repository presence.
-plugins/dsh-jvs-console/
+# `dsh-jvs-console` used to be excluded here as a local-only plugin. It is a
+# plugin like any other — installed into the desktop profile by symlink, which
+# is how `dsh-session-hub` is installed too — so it is tracked.

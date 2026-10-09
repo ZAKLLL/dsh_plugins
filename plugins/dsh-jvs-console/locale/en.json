@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "JVS Console",
+    "description": "A quick console for the Zakl Agent repo in the right sidebar: jvs status at a glance, start/stop/restart the xy_proxy jump-host tunnels, and run the everyday jvs subcommands with their output right there."
+  }
+}
