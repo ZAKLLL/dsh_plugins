@@ -16,7 +16,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -30,6 +30,7 @@ const {
   ensureMenubarHelper,
   helperNeedsBuild,
   menubarPaths,
+  newestSdk,
   normalizeMenubarConfig,
   payloadFor,
   readMenubarCommand,
@@ -362,12 +363,91 @@ equal(helperNeedsBuild({ mtimeMs: 5 }, { mtimeMs: 1 }), false, "a binary newer t
 equal(helperNeedsBuild({ mtimeMs: 1 }, { mtimeMs: 5 }), true, "an edited source must rebuild it");
 equal(helperNeedsBuild({ mtimeMs: 1 }, null), false, "with no source there is nothing to rebuild from");
 ok(swiftcCandidates({}).includes("/usr/bin/swiftc"), "the system toolchain is always a candidate");
+// Existing is not the same as working: `/usr/bin/swiftc` is a shim for whichever
+// developer directory is selected, and a selected Xcode whose licence has never
+// been agreed refuses every invocation. The command line tools' own toolchain is
+// the one that still works, so it has to be on the list.
+ok(
+  swiftcCandidates({}).includes("/Library/Developer/CommandLineTools/usr/bin/swiftc"),
+  "the command line tools' toolchain must be a candidate of its own",
+);
 equal(
   swiftcCandidates({ DSH_SESSION_HUB_SWIFTC: "/tmp/my-swiftc" })[0],
   "/tmp/my-swiftc",
   "an override is tried first, and an empty one is dropped",
 );
 console.log("menubar: rebuild rule");
+
+/* ------------------------------------------------------------------ *
+ * 4b. A toolchain whose default target is newer than the SDK it ships
+ * ------------------------------------------------------------------ */
+
+// The SDK a compiler can use is a fact about a directory, so it is read off one:
+// newest first, whatever else is in there ignored, nothing named when there is
+// nothing to name.
+ok(
+  newestSdk(["MacOSX14.4.sdk", "MacOSX26.2.sdk", "MacOSX.sdk", "README"]).path.endsWith("/MacOSX26.2.sdk"),
+  "the newest SDK is the one named",
+);
+equal(newestSdk(["MacOSX14.4.sdk", "MacOSX9.3.sdk"]).path.endsWith("/MacOSX14.4.sdk"), true, "by number, not by text");
+equal(newestSdk(["MacOSX14.4.sdk"]).target, "macosx14.0", "and the target is no newer than it");
+equal(newestSdk([]), null, "an empty directory names nothing");
+equal(newestSdk(null), null, "and so does one that could not be read");
+
+if (process.platform !== "darwin") {
+  console.log("menubar: not macOS — skipping the SDK retry");
+} else {
+  const sdkRoot = "/Library/Developer/CommandLineTools/SDKs";
+  const sdkNames = await readdir(sdkRoot).catch(() => []);
+  const sdk = newestSdk(sdkNames);
+  if (sdk === null) {
+    console.log("menubar: no command line tools SDK on this machine — skipping the SDK retry");
+  } else {
+    // A compiler that behaves exactly like the real one does on a machine whose OS
+    // is newer than its tools: it loads no standard library unless it is told which
+    // SDK to use. The retry has to be what turns that into a built helper.
+    const probeDir = join(process.env.DSH_SESSION_HUB_HOME, "sdk-retry");
+    await mkdir(probeDir, { recursive: true });
+    const fake = join(probeDir, "swiftc-under-test");
+    await writeFile(
+      fake,
+      [
+        "#!/bin/sh",
+        'sdk=""',
+        'out=""',
+        'want_out=""',
+        'for arg in "$@"; do',
+        '  if [ "$want_out" = "1" ]; then out="$arg"; want_out=""; continue; fi',
+        '  if [ "$arg" = "-o" ]; then want_out="1"; continue; fi',
+        '  if [ "$arg" = "-sdk" ]; then sdk="yes"; fi',
+        "done",
+        'if [ -z "$sdk" ]; then',
+        `  echo "error: unable to load standard library for target '${process.arch === "x64" ? "x86_64" : process.arch}-apple-macosx99.0'" >&2`,
+        "  exit 1",
+        "fi",
+        'printf "#!/bin/sh\\nexit 0\\n" > "$out"',
+        "exit 0",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const probePaths = menubarPaths(probeDir);
+    const previous = process.env.DSH_SESSION_HUB_SWIFTC;
+    process.env.DSH_SESSION_HUB_SWIFTC = fake;
+    try {
+      const built = await ensureMenubarHelper(probePaths);
+      equal(built.ok, true, `a toolchain that ships SDKs must be usable with the SDK it has: ${built.reason ?? ""}`);
+      equal(built.built, true, "and that counts as a build, because it is one");
+      const log = await readFile(probePaths.buildLog, "utf8");
+      ok(log.includes("-sdk"), `with both attempts on the record:\n${log}`);
+      ok(log.includes("unable to load standard library"), "the first failure included, not hidden by the retry");
+    } finally {
+      if (previous === undefined) delete process.env.DSH_SESSION_HUB_SWIFTC;
+      else process.env.DSH_SESSION_HUB_SWIFTC = previous;
+    }
+    console.log("menubar: an SDK-pinned retry builds where the plain compile cannot");
+  }
+}
 
 /* ------------------------------------------------------------------ *
  * 5. The bridge loop, with a fake dispatcher and a fake spawner
@@ -706,6 +786,71 @@ if (!isDarwin) {
   equal(seen.length, afterDispose, "and stop publishing, so a reload cannot leave two loops running");
   console.log("menubar: dispose kills the helper and stops the loop");
 
+  /* ---- a toolchain that cannot build must not take the menu bar away ---- */
+  // The crash this is about: someone's Xcode has never had its licence agreed, so
+  // every compile fails. This drives the bridge's own directory, which is empty of
+  // a binary right now — section 6 builds the real one there.
+  {
+    const failingBridge = (reason, spawns, reported) =>
+      startMenubar(
+        {},
+        { menubar: { enabled: true, stateIntervalMs: 20, commandIntervalMs: 10 } },
+        {
+          dispatch: async (payload) => (payload.op === "preview" ? PREVIEW : { ok: true }),
+          environmentInfo: () => ENVIRONMENTS,
+          sweep: async () => MACHINE_ROWS,
+          ensureHelper: async () => ({ ok: false, reason }),
+          spawnHelper: (binary) => {
+            spawns.push(binary);
+            return { kill: () => {} };
+          },
+          onProblem: (problem) => reported.push(problem),
+        },
+      );
+
+    // Nothing to run and nothing that can build one: the reason is all there is to
+    // report, and reporting it is not optional.
+    const emptySpawns = [];
+    const emptyProblems = [];
+    const stopEmpty = failingBridge(
+      "no swiftc found (the Xcode command line tools provide it)",
+      emptySpawns,
+      emptyProblems,
+    );
+    ok(
+      await waitFor(() => emptyProblems.length > 0, "the build failure to be reported"),
+      "with no binary and no compiler, the reason must reach the host log",
+    );
+    ok(emptyProblems.some((reason) => /no swiftc found/.test(reason)), "in its own words");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    equal(emptySpawns.length, 0, "and nothing may be started, because nothing can be");
+    stopEmpty();
+
+    // The binary already on disk still runs, and the state document is shaped to
+    // stay readable by an older helper — so the choice is between a surface a
+    // version behind and no surface at all. It starts, and the reason goes with it.
+    await writeFile(paths.binary, "#!/bin/sh\n", "utf8");
+    const staleSpawns = [];
+    const staleProblems = [];
+    const stopStale = failingBridge(
+      "swiftc failed: You have not agreed to the Xcode license agreements.",
+      staleSpawns,
+      staleProblems,
+    );
+    ok(
+      await waitFor(() => staleSpawns.length === 1, "the helper already on disk to be started"),
+      "a helper that cannot be rebuilt must not take the status item away",
+    );
+    equal(staleSpawns[0], paths.binary, "and the binary that starts must be the one on disk");
+    ok(
+      staleProblems.some((reason) => /license agreements/.test(reason)),
+      `with the reason still reported, so the toolchain gets fixed: ${staleProblems.join("; ")}`,
+    );
+    stopStale();
+    // Section 6 builds the real helper here, and must find nothing.
+    await rm(paths.binary);
+  }
+
   /* ---------------------------------------------------------------- *
    * 6. The native half actually builds and renders
    * ---------------------------------------------------------------- */
@@ -717,10 +862,21 @@ if (!isDarwin) {
     return null;
   })();
 
-  if (swiftc === null) {
-    console.log("menubar: swiftc not found — skipping the native build and rendering check");
+  // A compiler that exists but cannot run is a fact about the machine, not about
+  // this source: a selected Xcode whose licence has not been agreed, or a command
+  // line tools install older than the system it is building for. It is reported as
+  // its own outcome rather than as a Swift error that is not there.
+  const built = swiftc === null ? null : await ensureMenubarHelper(paths);
+  const toolchainUnusable =
+    built !== null && !built.ok && /licence|license agreements|unable to load standard library/.test(built.reason ?? "");
+
+  if (swiftc === null || toolchainUnusable) {
+    console.log(
+      built === null
+        ? "menubar: swiftc not found — skipping the native build and rendering check"
+        : `menubar: no usable swiftc on this machine — skipping the native check (${built.reason})`,
+    );
   } else {
-    const built = await ensureMenubarHelper(paths);
     ok(built.ok === true, `the helper must build from its source: ${built.reason ?? ""}`);
     equal(built.built, true, "and it must actually have been built");
     const rebuild = await ensureMenubarHelper(paths);
@@ -864,6 +1020,202 @@ if (!isDarwin) {
       `and both axes at the same scale: ${bytes.readUInt32BE(16)}x${bytes.readUInt32BE(20)}`,
     );
     console.log(`menubar: the detail popup renders to a ${size[1]}x${size[2]} PNG`);
+
+    /* ---------------------------------------------------------------- *
+     * The panel: every machine, in one list off the same icon
+     * ---------------------------------------------------------------- */
+
+    // Its subject is the machines, so its fixture has three of them: the one this
+    // DSH is on, one that is reachable but elsewhere, and one that is down. A
+    // panel that shows two of the three is the exact failure this asserts against.
+    const panelPreview = {
+      ...PREVIEW,
+      sessions: [
+        // One row per kind of destination a live session can have: a cmux
+        // workspace, a terminal tab (with the tty that makes the jump exact), a
+        // terminal with no scripting dictionary, and no window at all.
+        {
+          ...PREVIEW.sessions[0],
+          key: "cmux:1",
+          title: "cmux 里的会话",
+          jump: { kind: "cmux", label: "cmux", workspaceId: "w1", surfaceId: "s1" },
+        },
+        {
+          ...PREVIEW.sessions[0],
+          key: "term:1",
+          title: "Terminal 的标签页",
+          jump: {
+            kind: "terminal",
+            label: "Terminal",
+            app: "/System/Applications/Utilities/Terminal.app",
+            tty: "/dev/ttys003",
+          },
+        },
+        {
+          ...PREVIEW.sessions[0],
+          key: "warp:1",
+          title: "没有脚本接口的终端",
+          jump: { kind: "app", label: "Warp", path: "/Applications/Warp.app" },
+        },
+        { ...PREVIEW.sessions[0], key: "plain:1", title: "没有窗口的会话", jump: null },
+        PREVIEW.sessions[1],
+      ],
+    };
+    // The count is the machine's own answer, not the length of the list: keep the
+    // two equal here so this fixture is not arguing with itself, and let the swept
+    // machine below be the one that shows fewer rows than it is running.
+    panelPreview.runningCount = panelPreview.sessions.length;
+    // And one machine long enough that the list cannot fit its window, because that
+    // is the ordinary case — several machines, several rows each — and a machine
+    // below the fold that cannot be scrolled to is a machine that is not on the
+    // panel. None of these rows has anywhere to go, so the buttons stay countable.
+    const panelMachines = MACHINES.map((machine) =>
+      machine.id === "local"
+        ? {
+            ...machine,
+            runningCount: 12,
+            sessions: Array.from({ length: 10 }, (_, index) => ({
+              key: `claude:/tmp/elsewhere-${index}.jsonl`,
+              agent: "claude",
+              agentLabel: "Claude Code",
+              title: `别的机器上的第 ${index + 1} 条`,
+            })),
+          }
+        : machine,
+    );
+    await writeState(buildMenubarState({ ...swiftArgs, preview: panelPreview, machines: panelMachines }));
+    const dumpPanel = async () => (await execFileAsync(paths.binary, ["--dir", dir, "--dump-panel"])).stdout;
+    const panel = await dumpPanel();
+
+    ok(panel.includes("PANEL 460x560"), `the panel must be the one fixed surface it is built as:\n${panel}`);
+    ok(/^SUBTITLE 3 台机器/m.test(panel), `and say how many machines it is showing:\n${panel}`);
+    // Every machine's running count, not the number of rows on screen: this one has
+    // a machine running three and listing one, and a header that says five while
+    // eight are running is the same lie as leaving a machine off the list.
+    ok(panel.includes("TITLE 运行中的会话 17"), `the title must count every machine's sessions:\n${panel}`);
+    equal(
+      (panel.match(/^MACHINE /gm) ?? []).length,
+      3,
+      "all three machines must be listed, the unreachable one included",
+    );
+    ok(/^MACHINE \* pro14 /m.test(panel), `the machine this DSH is on must be the marked one:\n${panel}`);
+    ok(/^MACHINE\s+本机 /m.test(panel), `and a reachable machine elsewhere must be there, unmarked:\n${panel}`);
+    ok(
+      /^MACHINE\s+pro22 /m.test(panel),
+      `and so must the one that is down: "unreachable" and "not on the list" are different facts:\n${panel}`,
+    );
+    ok(
+      panel.includes("ERROR pro22 ssh: connect to host pro22 port 22: Operation timed out"),
+      `with its own reason beside it, not a bare silence:\n${panel}`,
+    );
+    // A machine that is running more than it could list says both numbers: the one
+    // worth acting on is the count, and hiding the shortfall would make a truncated
+    // list look like an idle machine.
+    ok(
+      panel.includes("运行中 12 · 列出 10"),
+      `a machine running more than it listed must say both numbers:\n${panel}`,
+    );
+
+    // The button says where it goes. A destination discovered after the click is
+    // not one anybody could have chosen to jump to, so it is named in the row.
+    ok(
+      panel.includes("ACTION jump 定位 cmux 切到它在 cmux 里的工作区"),
+      `a cmux row must offer the workspace jump, named:\n${panel}`,
+    );
+    ok(
+      panel.includes("ACTION jump 定位 Terminal 切到它在 Terminal 里的那个标签页 · /dev/ttys003"),
+      `a terminal row must name the tab it goes to, tty and all:\n${panel}`,
+    );
+    ok(
+      panel.includes("ACTION jump 定位 Warp 把 Warp 切到前面"),
+      `a terminal with no scripting dictionary gets the app jump, said as what it is:\n${panel}`,
+    );
+    ok(panel.includes("ACTION open 在 cmux 中打开"), `a row with no window must offer the transport way:\n${panel}`);
+    ok(
+      panel.includes("NOTE DSH 会话由那台机器上的 DSH 自己打开"),
+      `and a row nothing here can open must say why instead of offering a button that cannot work:\n${panel}`,
+    );
+
+    // The boundary, asserted rather than assumed. Everything a press sends is
+    // resolved by the Host against the machine it is bound to, so a button on
+    // another machine's row could only ever answer "unknown session key". So the
+    // foreign rows carry the reason and no control.
+    const activeBlock = panel.slice(panel.search(/^MACHINE \* pro14 /m), panel.search(/^MACHINE\s+本机 /m));
+    const foreignBlock = panel.slice(panel.search(/^MACHINE\s+本机 /m));
+    equal(
+      (activeBlock.match(/^ACTION /gm) ?? []).length,
+      4,
+      "each row on this machine that has something to do must offer exactly that",
+    );
+    equal(
+      (foreignBlock.match(/^ACTION /gm) ?? []).length,
+      0,
+      "and no row on another machine may offer one",
+    );
+    ok(
+      foreignBlock.includes("NOTE 在另一台机器上，只能在这里看"),
+      `the foreign rows must say why they are read-only:\n${foreignBlock}`,
+    );
+    ok(
+      panel.includes("FOOTER 定位和打开只对当前机器有效——别的机器上的窗口，要在那台机器上按"),
+      `said once for the whole panel rather than on every row:\n${panel}`,
+    );
+
+    // A list longer than the window it hangs in has to be reachable, and that is a
+    // question about geometry: a machine below the fold that cannot be scrolled to
+    // is a machine that is not on the panel.
+    const scrollLine = /SCROLL content=(\d+) viewport=(\d+)/.exec(panel);
+    ok(scrollLine !== null, `the panel must report its own geometry:\n${panel}`);
+    ok(
+      Number(scrollLine[1]) > Number(scrollLine[2]),
+      `and the rows past the fold must be reachable by scrolling: ${scrollLine[0]}`,
+    );
+
+    const panelPng = join(dir, "panel.png");
+    const renderedPanel = (await execFileAsync(paths.binary, ["--dir", dir, "--render-panel", panelPng])).stdout;
+    ok(renderedPanel.includes("RENDER 460x560"), `the panel must draw to a PNG at the size it claims: ${renderedPanel}`);
+    const panelBytes = await readFile(panelPng);
+    ok(panelBytes.length > 1000, "with something in it, not an empty frame");
+    const panelScale = panelBytes.readUInt32BE(16) / 460;
+    ok(panelScale === 1 || panelScale === 2, `at a whole display scale, got ${panelScale}`);
+    ok(
+      panelBytes.readUInt32BE(20) === 560 * panelScale,
+      `with both axes at that scale: ${panelBytes.readUInt32BE(16)}x${panelBytes.readUInt32BE(20)}`,
+    );
+
+    // A panel opened before the first sweep lands is the first thing anyone sees,
+    // so the empty document has to be drawn rather than crash or come up blank.
+    await writeFile(paths.state, "null", "utf8");
+    const emptyPanel = await dumpPanel();
+    ok(!/^MACHINE /m.test(emptyPanel), `an empty document must produce no machine rows:\n${emptyPanel}`);
+    ok(emptyPanel.includes("FOOTER hidden"), `and nothing to explain:\n${emptyPanel}`);
+    const emptyPng = join(dir, "panel-empty.png");
+    ok(
+      (await execFileAsync(paths.binary, ["--dir", dir, "--render-panel", emptyPng])).stdout.includes("RENDER 460x560"),
+      "an empty panel must still render",
+    );
+    ok(!(await readFile(emptyPng)).equals(panelBytes), "and must not look like one with machines in it");
+
+    // One machine, which is also the shape an older Host publishes: no machine
+    // list at all. The panel must draw it, mark it, and drop the footer — there is
+    // nothing out of reach to explain.
+    await writeState(
+      buildMenubarState({
+        ...swiftArgs,
+        preview: noJumpPreview,
+        now: Date.now(),
+        opening: { key: "claude:/tmp/a.jsonl", at: Date.now() - 5000 },
+      }),
+    );
+    const soloPanel = await dumpPanel();
+    ok(/^MACHINE \* pro14\b/m.test(soloPanel), `with no machine list the one machine must still be drawn:\n${soloPanel}`);
+    equal((soloPanel.match(/^MACHINE /gm) ?? []).length, 1, "and it must be the only one");
+    ok(soloPanel.includes("FOOTER hidden"), `with no boundary to explain:\n${soloPanel}`);
+    ok(
+      soloPanel.includes("NOTE 正在打开… 已 5s"),
+      `and a row that is coming up must say how long for:\n${soloPanel}`,
+    );
+    console.log("menubar: the panel lists every machine, names each destination, and buttons only what works");
 
     // The two states a person actually saw go wrong: a slow first start has to
     // look slow — "opening…" after a minute reads as a hang — and a failure has

@@ -23,7 +23,7 @@
 
 import { execFile, spawn } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
-import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -269,6 +269,9 @@ export function swiftcCandidates(environment = process.env) {
   return [
     environment.DSH_SESSION_HUB_SWIFTC,
     "/usr/bin/swiftc",
+    // The command line tools' own toolchain, which keeps working when the selected
+    // developer directory is an Xcode that cannot be used.
+    "/Library/Developer/CommandLineTools/usr/bin/swiftc",
     "/usr/local/bin/swiftc",
     "/opt/homebrew/bin/swiftc",
   ].filter((candidate) => typeof candidate === "string" && candidate !== "");
@@ -276,6 +279,52 @@ export function swiftcCandidates(environment = process.env) {
 
 function statOrNull(path) {
   return stat(path).catch(() => null);
+}
+
+/** Where a command-line-tools toolchain keeps its SDKs. */
+const CLT_SDK_ROOT = "/Library/Developer/CommandLineTools/SDKs";
+
+/**
+ * The newest macOS SDK a set of SDK directory names offers.
+ *
+ * A toolchain compiles for its *own* default target, which follows the running OS,
+ * and loads the standard library out of whichever SDK it ships. When those two
+ * disagree — an OS newer than the command line tools, which is the ordinary state
+ * of a Mac that has been updated — every compile fails with "unable to load
+ * standard library for target '…'". Naming the newest SDK the tools do have, and a
+ * target no newer than it, is the difference between "cannot build a menu bar" and
+ * a menu bar. Nothing here is a guess about which compiler is right: it is the
+ * compiler's own directory listing.
+ *
+ * @returns {{path: string, target: string} | null}
+ */
+export function newestSdk(names, root = CLT_SDK_ROOT) {
+  const found = [];
+  for (const name of names ?? []) {
+    const match = /^MacOSX([0-9]+(?:\.[0-9]+)*)\.sdk$/.exec(name);
+    if (match === null) continue;
+    found.push({ name, parts: match[1].split(".").map(Number) });
+  }
+  if (found.length === 0) return null;
+  found.sort((left, right) => {
+    for (let index = 0; index < Math.max(left.parts.length, right.parts.length); index += 1) {
+      const difference = (right.parts[index] ?? 0) - (left.parts[index] ?? 0);
+      if (difference !== 0) return difference;
+    }
+    return 0;
+  });
+  const best = found[0];
+  return { path: join(root, best.name), target: `macosx${best.parts[0]}.0` };
+}
+
+/** The architecture swiftc names for this machine, as a target triple component. */
+function swiftArch() {
+  return process.arch === "x64" ? "x86_64" : process.arch;
+}
+
+async function sdkForRetry() {
+  const names = await readdir(CLT_SDK_ROOT).catch(() => []);
+  return newestSdk(names);
 }
 
 function runSwiftc(swiftc, args) {
@@ -300,28 +349,61 @@ export async function ensureMenubarHelper(paths) {
   if (!helperNeedsBuild(binaryStat, sourceStat)) return { ok: true, binary: paths.binary, built: false };
   if (sourceStat === null) return { ok: false, reason: `helper source is missing: ${paths.source}` };
 
-  let swiftc = null;
-  for (const candidate of swiftcCandidates()) {
-    if ((await statOrNull(candidate)) !== null) {
-      swiftc = candidate;
-      break;
-    }
-  }
-  if (swiftc === null) {
-    return { ok: false, reason: "no swiftc found (the Xcode command line tools provide it)" };
-  }
+  // Existing is not the same as working. `/usr/bin/swiftc` is a shim for whatever
+  // developer directory is selected, and a selected Xcode that has never had its
+  // licence agreed refuses every invocation — on a machine whose command line
+  // tools are installed and fine. So each candidate is tried, and only the first
+  // failure is worth reporting.
+  let firstFailure = null;
+  let attempted = 0;
 
-  const result = await runSwiftc(swiftc, ["-swift-version", "5", "-O", "-o", paths.binary, paths.source]);
-  if (!result.ok) {
-    const message = (result.stderr || result.stdout).trim().split("\n").slice(0, 4).join("\n");
+  /**
+   * Every attempt worth explaining goes in the log, appended so a retry cannot
+   * erase the failure that provoked it — that pair is the whole diagnosis.
+   */
+  const record = async (label, result) => {
     try {
-      await writeFile(paths.buildLog, `${new Date().toISOString()}\n${result.stderr || result.stdout}\n`, "utf8");
+      const previous = await readFile(paths.buildLog, "utf8").catch(() => "");
+      const kept = previous.length > 16384 ? previous.slice(-16384) : previous;
+      const body = result.ok ? "built" : result.stderr || result.stdout;
+      await writeFile(paths.buildLog, `${kept}${new Date().toISOString()}\n[${label}]\n${body}\n`, "utf8");
     } catch {
       /* The build failure itself is the finding; the log is a convenience. */
     }
-    return { ok: false, reason: `swiftc failed: ${message.split("\n")[0] || "no output"}` };
+  };
+
+  const attempt = async (candidate, extra) => {
+    const args = ["-swift-version", "5", "-O", ...extra, "-o", paths.binary, paths.source];
+    const result = await runSwiftc(candidate, args);
+    // A plain compile that works is the ordinary case and leaves nothing to
+    // diagnose, so it is the only attempt that is not written down.
+    if (!result.ok || extra.length > 0) {
+      await record(extra.length === 0 ? candidate : `${candidate} ${extra.join(" ")}`, result);
+    }
+    if (result.ok) return { ok: true };
+    const message = (result.stderr || result.stdout).trim().split("\n").slice(0, 4).join("\n");
+    if (firstFailure === null) firstFailure = message;
+    return { ok: false, message };
+  };
+
+  for (const candidate of swiftcCandidates()) {
+    if ((await statOrNull(candidate)) === null) continue;
+    attempted += 1;
+    const plain = await attempt(candidate, []);
+    if (plain.ok) return { ok: true, binary: paths.binary, built: true };
+    // Only the one failure that a named SDK actually fixes is retried: anything
+    // else is a compiler with its own opinion, and repeating it with flags would
+    // just bury the first message.
+    if (!/unable to load standard library/.test(plain.message)) continue;
+    const sdk = await sdkForRetry();
+    if (sdk === null) continue;
+    const pinned = await attempt(candidate, ["-sdk", sdk.path, "-target", `${swiftArch()}-apple-${sdk.target}`]);
+    if (pinned.ok) return { ok: true, binary: paths.binary, built: true };
   }
-  return { ok: true, binary: paths.binary, built: true };
+  if (attempted === 0) {
+    return { ok: false, reason: "no swiftc found (the Xcode command line tools provide it)" };
+  }
+  return { ok: false, reason: `swiftc failed: ${(firstFailure ?? "").split("\n")[0] || "no output"}` };
 }
 
 /**
@@ -664,11 +746,19 @@ export function startMenubar(ctx, config, deps = {}) {
       await mkdir(dir, { recursive: true });
       const helper = await build(paths);
       if (helper.ok !== true) {
-        report(helper.reason);
-        return;
+        // A helper that cannot be rebuilt is not a reason to take the menu bar off
+        // someone's screen. An older build still draws the active machine — the
+        // state document is shaped to stay readable for exactly this — so it is
+        // started anyway, with the reason reported. A surface that is a version
+        // behind is a worse surface, not a missing one.
+        if ((await statOrNull(paths.binary)) === null) {
+          report(helper.reason);
+          return;
+        }
+        report(`${helper.reason} — the menu bar is running the helper that was already built`);
       }
       if (stopped) return;
-      child = launch(helper.binary, dir, process.pid, paths);
+      child = launch(paths.binary, dir, process.pid, paths);
       void publish().then(scheduleState, scheduleState);
       commandTimer = setInterval(() => {
         void pollCommand();

@@ -67,9 +67,16 @@ struct BlockedRow: Decodable {
 }
 
 struct JumpRow: Decodable {
-    /// `cmux` for a workspace, `app` for an application bundle.
+    /// `cmux` for a workspace, `terminal` for one tab of a scriptable terminal,
+    /// `app` for an application bundle that can only be brought forward whole.
     let kind: String?
     let label: String?
+    /// The terminal bundle, for the `terminal` kind: the tab to select lives in
+    /// that application, and naming it is how the tooltip can say which one.
+    let app: String?
+    /// The controlling terminal of the running process, for the `terminal` kind.
+    /// It is what makes the jump exact rather than "some window of that app".
+    let tty: String?
 }
 
 struct EnvironmentRow: Decodable {
@@ -138,6 +145,69 @@ struct HubState: Decodable {
     /// open button. Optional because a snapshot from an older Host has no such
     /// field, and "no cmux" is the honest reading of that.
     let cmux: Bool?
+    /// Every machine, each with its own rows. Optional for the same reason the
+    /// fields above are: a snapshot written before the Host could sweep has one
+    /// machine in it, and the flat fields are that machine.
+    let machines: [MachineRow]?
+
+    /// The machines to draw, with the flat snapshot standing in when this Host
+    /// does not know how to sweep. One answer, so no surface has to ask twice.
+    var allMachines: [MachineRow] {
+        if let machines, !machines.isEmpty { return machines }
+        return [
+            MachineRow(
+                id: active?.id ?? "local",
+                kind: active?.kind,
+                label: active?.label,
+                alias: nil,
+                active: true,
+                reachable: error == nil,
+                error: error,
+                cmux: cmux,
+                runningCount: runningCount,
+                at: generatedAt,
+                sessions: sessions ?? []
+            ),
+        ]
+    }
+
+    /// The machines in the order they are drawn: the one this helper is pointed at
+    /// first, because that is the one whose rows can be acted on and the one
+    /// someone opening the panel is usually after; then the rest in the order the
+    /// Host listed them, which is stable so rows do not move between polls.
+    ///
+    /// One answer, used by the panel and by the dump that describes it, so the two
+    /// cannot disagree about what is on screen.
+    var panelMachines: [MachineRow] {
+        let listed = allMachines
+        return listed.filter { $0.active == true } + listed.filter { $0.active != true }
+    }
+}
+
+/// One machine and what is running on it.
+///
+/// The panel is the reason this exists: showing what is running *everywhere* is
+/// the whole point, and a snapshot that could only describe the machine the panel
+/// happened to be pointed at could not do it.
+struct MachineRow: Decodable {
+    let id: String?
+    let kind: String?
+    let label: String?
+    let alias: String?
+    /// The machine the window behind the menu bar is pointed at.
+    let active: Bool?
+    /// Whether it answered. A machine that is down is a row with a reason, not a
+    /// missing row: "unreachable" and "not there" are different facts.
+    let reachable: Bool?
+    let error: String?
+    /// Whether cmux is on *that* machine — the word on its rows' open button.
+    let cmux: Bool?
+    let runningCount: Int?
+    /// When these rows were read, in milliseconds since the epoch. Rows from a
+    /// machine that is read every few seconds are a few seconds old, and the
+    /// surface says so rather than pretending otherwise.
+    let at: Double?
+    let sessions: [SessionRow]?
 }
 
 // MARK: - Formatting
@@ -349,6 +419,204 @@ func detailStatus(_ session: SessionRow?, opening: OpenInFlight?, failure: OpenF
     return session.pending == nil ? "运行中" : "等待输入"
 }
 
+// MARK: - What the panel says
+
+/// One button on a panel row, named before it is pressed.
+///
+/// The destination is decided here, from the snapshot, for the same reason the
+/// menu's jump label is: a button that says where it goes is a button someone can
+/// decide about, and "定位" that turns out to open an application is not.
+struct PanelAction {
+    /// `jump` or `open`: which command the press writes.
+    let kind: String
+    let title: String
+    let tooltip: String
+}
+
+/// One session, as the panel draws it.
+struct PanelRowLine {
+    let key: String
+    let title: String
+    let meta: String
+    /// The button, when this row has one. At most one: a jump means the session is
+    /// already running somewhere, and "open beside it" is an offer to start a
+    /// second copy of a live session — which every agent here refuses.
+    let action: PanelAction?
+    /// Why there is no button, or how the last click went. Never both.
+    let note: String?
+    let noteIsFailure: Bool
+}
+
+/// One machine, with its rows.
+struct PanelSection {
+    let id: String
+    let title: String
+    /// `当前` for the machine the window behind this menu bar is pointed at.
+    let badge: String?
+    /// How much is running there, and how fresh that answer is.
+    let detail: String
+    /// The probe's own words when the machine did not answer. A machine that is
+    /// down is a row with a reason: "unreachable" and "nothing running" are
+    /// different facts, and only one of them is answered by showing nothing.
+    let error: String?
+    let rows: [PanelRowLine]
+    let active: Bool
+}
+
+/// The panel's header: the totals, and how old they are.
+func panelHeader(_ state: HubState?, now: Date) -> (title: String, subtitle: String) {
+    let machines = state?.panelMachines ?? []
+    // Each machine's own count where it has one: a machine whose list was cut to
+    // what fits is still running everything it is running, and the title is the one
+    // number that claims to be about all of them.
+    let running = machines.reduce(0) { $0 + ($1.runningCount ?? $1.sessions?.count ?? 0) }
+    let title = "运行中的会话 \(running)"
+    guard machines.count > 0 else { return (title, "等 DSH 的第一份快照…") }
+    var facts = ["\(machines.count) 台机器"]
+    if let at = state?.generatedAt, at > 0 {
+        let date = Date(timeIntervalSince1970: at / 1000)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let age = Int(max(0, now.timeIntervalSince(date)))
+        facts.append("更新于 \(formatter.string(from: date))")
+        facts.append("\(age)s 前")
+    }
+    return (title, facts.joined(separator: " · "))
+}
+
+/// The line that explains why the other machines' rows have no buttons.
+///
+/// Worth one line: a row that offers nothing is otherwise indistinguishable from
+/// a row this helper cannot act on, and the difference is a person walking to a
+/// different machine.
+let panelFootNote = "定位和打开只对当前机器有效——别的机器上的窗口，要在那台机器上按"
+
+/// One machine's section, in reading order.
+func panelSection(_ machine: MachineRow, state: HubState?, now: Date) -> PanelSection {
+    let id = machine.id ?? ""
+    let label = machine.label ?? machine.alias ?? id
+    let active = machine.active == true
+    let reachable = machine.reachable != false
+    let sessions = machine.sessions ?? []
+
+    var facts: [String] = []
+    if reachable {
+        // The machine's own count, not the number of rows in hand: a sweep lists
+        // what fits, and a header that calls thirty running sessions "12" is the
+        // kind of number someone would act on.
+        let running = machine.runningCount ?? sessions.count
+        facts.append("运行中 \(running)")
+        if running > sessions.count { facts.append("列出 \(sessions.count)") }
+        if let at = machine.at, at > 0 {
+            let age = Int(max(0, now.timeIntervalSince(Date(timeIntervalSince1970: at / 1000))))
+            facts.append(age < 2 ? "刚读过" : "\(age)s 前读过")
+        }
+    }
+
+    var rows: [PanelRowLine] = []
+    for session in sessions {
+        let key = session.key ?? ""
+        guard !key.isEmpty else { continue }
+        // The meta line is the session's own facts, spelled by the same function
+        // the menu uses; whether it is opening, failed or unreachable is the note
+        // below it. Passing the state here as well would say "正在打开…" twice on
+        // two consecutive lines.
+        let lines = sessionLines(session)
+        let failure = failureFor(state, key: key)
+
+        var action: PanelAction? = nil
+        var note: String? = nil
+        if let failure = failure {
+            // The last click is the thing to say, and the button comes back: a
+            // failure is a reason to try again, not a reason to take the control
+            // away.
+            note = "打开失败：\(failure.message ?? "原因未知")"
+        } else if let opening = openingFor(state, key: key), let elapsed = opening.elapsedMs, elapsed >= 3000,
+                  let running = formatDuration(elapsed) {
+            note = "正在打开… 已 \(running)"
+        } else if openingFor(state, key: key) != nil {
+            note = "正在打开…"
+        }
+        action = panelAction(session, active: active, machineHasCmux: machine.cmux == true)
+        if action == nil && note == nil {
+            note = active
+                ? (blockedReason(session.blocked) ?? "这里没有能打开它的方式")
+                : "在另一台机器上，只能在这里看"
+        }
+
+        rows.append(
+            PanelRowLine(
+                key: key,
+                title: lines.first,
+                meta: lines.second,
+                action: action,
+                note: note,
+                noteIsFailure: failure != nil
+            )
+        )
+    }
+
+    return PanelSection(
+        id: id,
+        title: label,
+        badge: active ? "当前" : nil,
+        detail: facts.joined(separator: " · "),
+        error: machine.error,
+        rows: rows,
+        active: active
+    )
+}
+
+/// The button this row can carry, if any.
+///
+/// Only rows on the machine this helper is pointed at: everything a press sends
+/// is resolved by the Host against *that* machine's store — that is what makes a
+/// jump exact — so a row belonging to another machine would be a button that
+/// answers "unknown session key". One machine's worth of buttons that work beats
+/// every machine's worth that do not.
+func panelAction(_ session: SessionRow, active: Bool, machineHasCmux: Bool) -> PanelAction? {
+    guard active else { return nil }
+    if let jump = session.jump {
+        let label = jump.label ?? ""
+        if !label.isEmpty {
+            switch jump.kind ?? "" {
+            case "cmux":
+                return PanelAction(
+                    kind: "jump",
+                    title: "定位 \(oneShort(label, 18))",
+                    tooltip: "切到它在 cmux 里的工作区"
+                )
+            case "terminal":
+                let tty = jump.tty.map { " · \($0)" } ?? ""
+                return PanelAction(
+                    kind: "jump",
+                    title: "定位 \(oneShort(label, 18))",
+                    tooltip: "切到它在 \(label) 里的那个标签页\(tty)"
+                )
+            default:
+                return PanelAction(kind: "jump", title: "定位 \(oneShort(label, 18))", tooltip: "把 \(label) 切到前面")
+            }
+        }
+    }
+    if session.canOpen == true {
+        return PanelAction(
+            kind: "open",
+            title: openButtonTitle(hasCmux: machineHasCmux),
+            tooltip: machineHasCmux
+                ? "切到这个项目的 cmux 工作区，没有就开一个并续接"
+                : "用 Terminal 续接这条会话"
+        )
+    }
+    return nil
+}
+
+/// A label cut to something a button can hold, on a character boundary.
+func oneShort(_ text: String, _ limit: Int) -> String {
+    let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if clean.count <= limit { return clean }
+    return String(clean.prefix(limit - 1)) + "…"
+}
+
 // MARK: - App
 
 @MainActor
@@ -362,14 +630,22 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
     private let hostPid: pid_t?
     /// One at a time: the popup is about *this* session.
     private var detail: SessionDetailPopover!
+    /// The panel every session on every machine is read in.
+    private var panel: SessionPanel!
+    /// The quick menu, kept for the right click rather than attached to the item:
+    /// attaching it would make the left click open a menu instead of the panel,
+    /// and there is no way to have both on one item.
+    private var quickMenu: NSMenu?
 
     init(directory: URL, hostPid: pid_t?) {
         self.directory = directory
         self.hostPid = hostPid
         super.init()
-        self.detail = SessionDetailPopover(
-            send: { [weak self] action, fields in self?.sendCommand(action, fields: fields) }
-        )
+        let send: (String, [String: String]) -> Void = { [weak self] action, fields in
+            self?.sendCommand(action, fields: fields)
+        }
+        self.detail = SessionDetailPopover(send: send)
+        self.panel = SessionPanel(send: send)
     }
 
     private var stateURL: URL { directory.appendingPathComponent("state.json") }
@@ -378,12 +654,38 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.toolTip = "Agents Session Manager"
+        // Left click expands the panel in place; the right click gets the menu.
+        // `sendAction(on:)` is what makes both reach one action, and the action
+        // is what knows which button it was.
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(statusClicked(_:))
+        statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         rebuildMenu()
 
         // Selector-based rather than the block API: this app is single-threaded
         // on the main run loop, and a selector cannot capture anything by accident.
         let timer = Timer(timeInterval: 1.0, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// The status item itself: expand, or hand the click to the menu.
+    ///
+    /// Control-click counts as a right click, the way it does everywhere else on
+    /// this platform — a person with one button still has to be able to reach the
+    /// menu, and the menu is where quitting lives.
+    @objc private func statusClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isRight = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        guard isRight else {
+            panel.toggle(state: state, from: sender)
+            return
+        }
+        // Built here rather than kept: the menu is the *quick* surface, and a menu
+        // that answers with a session list from a minute ago is worse than one that
+        // takes a few instructions longer to appear.
+        rebuildMenu()
+        guard let menu = quickMenu else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: 0), in: sender)
     }
 
     @objc private func tick() {
@@ -405,6 +707,7 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
         state = decoded
         rebuildMenu()
         detail.render(state)
+        panel.render(state)
     }
 
     // MARK: menu
@@ -446,7 +749,8 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
         quit.target = self
         menu.addItem(quit)
 
-        statusItem.menu = menu
+        statusItem.menu = nil
+        quickMenu = menu
 
         if let image = NSImage(systemSymbolName: statusSymbolName(state), accessibilityDescription: "Agents Session Manager") {
             image.isTemplate = true
@@ -550,6 +854,18 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
     /// Draw the detail popup to a PNG, for review without a menu bar.
     func renderSessionDetail(_ state: HubState?, to path: String) -> String? {
         detail.renderSnapshot(state: state, to: path)
+    }
+
+    /// `--dump-panel` builds the panel in memory only, the same way `--dump`
+    /// builds the menu: every machine, every row, and which button each row got.
+    func panelSnapshot(_ state: HubState?) -> [String] {
+        panel.testingSnapshot(state: state)
+    }
+
+    /// Draw the panel to a PNG. A panel is a layout, and a layout is the one part
+    /// of this half that no dump can check.
+    func renderPanel(_ state: HubState?, to path: String) -> String? {
+        panel.renderSnapshot(state: state, to: path)
     }
 
     @objc private func switchEnvironment(_ sender: NSMenuItem) {
@@ -987,6 +1303,465 @@ final class SessionDetailPopover: NSObject {
     }
 }
 
+// MARK: - The panel
+
+/// A row's button, which remembers the session it is about.
+///
+/// `tag` would be an index into a list that is rebuilt on every poll, which is
+/// exactly how a button ends up acting on the row above the one that was pressed.
+final class PanelActionButton: NSButton {
+    var sessionKey = ""
+}
+
+/// Every machine, every session, in one list hanging off the status item.
+///
+/// A popover rather than a window because it belongs to the status item: a person
+/// clicks the icon, reads, and looks away. Left click expands it in place; the
+/// right-click menu stays as the quick path (switch machine, restart nothing,
+/// quit) so nothing that used to be one click away is now two.
+///
+/// The rows are not clickable on purpose. The detail popup exists for reading one
+/// session, and a row that opens on click *and* carries two buttons is a row where
+/// a miss does something unexpected.
+@MainActor
+final class SessionPanel: NSObject, NSPopoverDelegate {
+    /// Fixed, unlike the detail popup: a dashboard that resized itself every two
+    /// seconds would move its rows out from under the pointer, and a scroll
+    /// position is most of reading a list.
+    static let width: CGFloat = 460
+    static let height: CGFloat = 560
+
+    private let popover = NSPopover()
+    private let onSend: (String, [String: String]) -> Void
+    private var header: NSTextField!
+    private var subtitle: NSTextField!
+    private var footer: NSTextField!
+    private var list: NSStackView!
+    private var empty: NSTextField!
+    private var scroll: NSScrollView!
+    private var state: HubState?
+    /// When this panel last closed itself, so the click that closed it does not
+    /// immediately open it again.
+    private var closedAt: Date?
+
+    init(send: @escaping (String, [String: String]) -> Void) {
+        self.onSend = send
+        super.init()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+    }
+
+    var isShown: Bool { popover.isShown }
+
+    /// Show it under the status item, or close it if it is already up.
+    func toggle(state: HubState?, from anchor: NSView?) {
+        if popover.isShown {
+            popover.performClose(nil)
+            return
+        }
+        if let closedAt = closedAt, Date().timeIntervalSince(closedAt) < 0.25 { return }
+        show(state: state, from: anchor)
+    }
+
+    func show(state: HubState?, from anchor: NSView?) {
+        self.state = state
+        if popover.contentViewController == nil {
+            popover.contentViewController = viewController()
+        }
+        renderContent()
+        guard let anchor = anchor, let view = popover.contentViewController?.view else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        view.layoutSubtreeIfNeeded()
+        popover.contentSize = view.fittingSize
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+    }
+
+    /// Redraw from a fresh snapshot, keeping the reader where they were.
+    ///
+    /// The whole list is rebuilt rather than diffed, which is the same choice the
+    /// detail popup makes and for the same reason: the state is a handful of rows
+    /// and the code stays readable. The scroll offset is the one piece of state
+    /// worth carrying across, because losing it every two seconds makes the list
+    /// unreadable rather than merely redrawn.
+    func render(_ state: HubState?) {
+        self.state = state
+        guard popover.isShown, popover.contentViewController != nil else { return }
+        let offset = scroll.contentView.bounds.origin
+        renderContent()
+        if let view = popover.contentViewController?.view {
+            view.layoutSubtreeIfNeeded()
+            scroll.contentView.scroll(to: offset)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        closedAt = Date()
+    }
+
+    // MARK: content
+
+    private func viewController() -> NSViewController {
+        let content = FlippedView()
+        content.frame = NSRect(x: 0, y: 0, width: SessionPanel.width, height: SessionPanel.height)
+        // Stated rather than inherited: this panel is a list of machine names and
+        // session titles in whatever script they were written in, and it must read
+        // the same way whatever the caller's locale asks for.
+        content.userInterfaceLayoutDirection = .leftToRight
+
+        let root = NSStackView()
+        root.orientation = .vertical
+        root.alignment = .width
+        root.spacing = 8
+        root.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+        root.translatesAutoresizingMaskIntoConstraints = false
+
+        let title = NSTextField(labelWithString: "Agents Session Manager")
+        title.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        title.textColor = NSColor.labelColor
+        title.lineBreakMode = .byTruncatingTail
+        header = title
+
+        let detail = NSTextField(labelWithString: "")
+        detail.font = NSFont.systemFont(ofSize: 11)
+        detail.textColor = NSColor.secondaryLabelColor
+        detail.lineBreakMode = .byTruncatingTail
+        subtitle = detail
+
+        let head = NSStackView(views: [title, detail])
+        head.orientation = .vertical
+        head.alignment = .leading
+        head.spacing = 2
+
+        let refresh = NSButton(title: "立即刷新", target: self, action: #selector(refreshNow))
+        refresh.bezelStyle = .rounded
+        refresh.controlSize = .small
+        refresh.toolTip = "让 DSH 立刻把每台机器重新读一遍"
+
+        let top = NSStackView(views: [head, refresh])
+        top.orientation = .horizontal
+        top.alignment = .top
+        top.spacing = 8
+        head.widthAnchor.constraint(equalTo: top.widthAnchor, constant: -90).isActive = true
+        title.widthAnchor.constraint(equalTo: head.widthAnchor).isActive = true
+        detail.widthAnchor.constraint(equalTo: head.widthAnchor).isActive = true
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .width
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        list = stack
+
+        let document = FlippedView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(stack)
+
+        let scroller = NSScrollView()
+        scroller.translatesAutoresizingMaskIntoConstraints = false
+        scroller.hasVerticalScroller = true
+        scroller.autohidesScrollers = true
+        scroller.drawsBackground = false
+        scroller.borderType = .noBorder
+        scroller.documentView = document
+        scroll = scroller
+
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: document.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor),
+            document.widthAnchor.constraint(equalTo: scroller.contentView.widthAnchor),
+        ])
+
+        let nothing = NSTextField(wrappingLabelWithString: "")
+        nothing.font = NSFont.systemFont(ofSize: 12)
+        nothing.textColor = NSColor.secondaryLabelColor
+        nothing.cell?.wraps = true
+        nothing.preferredMaxLayoutWidth = SessionPanel.width - 28
+        nothing.isHidden = true
+        empty = nothing
+
+        let note = NSTextField(labelWithString: panelFootNote)
+        note.font = NSFont.systemFont(ofSize: 11)
+        note.textColor = NSColor.tertiaryLabelColor
+        note.lineBreakMode = .byTruncatingTail
+        note.isHidden = true
+        footer = note
+
+        root.addArrangedSubview(top)
+        root.addArrangedSubview(scroller)
+        root.addArrangedSubview(nothing)
+        root.addArrangedSubview(note)
+        for view in [top, scroller, nothing, note] {
+            view.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -28).isActive = true
+        }
+        scroller.heightAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+
+        content.addSubview(root)
+        NSLayoutConstraint.activate([
+            root.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            root.topAnchor.constraint(equalTo: content.topAnchor),
+            root.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            content.widthAnchor.constraint(equalToConstant: SessionPanel.width),
+            content.heightAnchor.constraint(equalToConstant: SessionPanel.height),
+        ])
+
+        let controller = NSViewController()
+        controller.view = content
+        return controller
+    }
+
+    /// Build the whole list. Called on every fresh snapshot, and on the first
+    /// expand — the two paths differ only in whether there is a reader to keep in
+    /// place, which `render` handles.
+    private func renderContent() {
+        let now = Date()
+        let head = panelHeader(state, now: now)
+        header.stringValue = head.title
+        subtitle.stringValue = head.subtitle
+
+        for view in list.arrangedSubviews {
+            view.removeFromSuperview()
+        }
+
+        let machines = state?.panelMachines ?? []
+        for machine in machines {
+            let view = sectionView(panelSection(machine, state: state, now: now))
+            list.addArrangedSubview(view)
+            // Both edges, not just the width: `.width` alignment decides how wide a
+            // section is and leaves *where* it is to the layout engine, which put
+            // the whole list in the middle of the panel.
+            view.leadingAnchor.constraint(equalTo: list.leadingAnchor).isActive = true
+            view.trailingAnchor.constraint(equalTo: list.trailingAnchor).isActive = true
+        }
+
+        if machines.isEmpty {
+            empty.stringValue = "还没有任何机器的快照。等 DSH 把第一轮读完，这里就会列出它们。"
+            empty.isHidden = false
+            scroll.isHidden = true
+        } else {
+            empty.isHidden = true
+            scroll.isHidden = false
+        }
+        footer.isHidden = machines.count < 2
+    }
+
+    private func sectionView(_ section: PanelSection) -> NSView {
+        let name = NSTextField(labelWithString: section.title)
+        name.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        name.textColor = section.error == nil ? NSColor.labelColor : NSColor.systemRed
+        name.lineBreakMode = .byTruncatingTail
+
+        var headViews: [NSView] = [name]
+        if let badge = section.badge {
+            let mark = NSTextField(labelWithString: badge)
+            mark.font = NSFont.systemFont(ofSize: 10, weight: .medium)
+            mark.textColor = NSColor.controlAccentColor
+            headViews.append(mark)
+        }
+        let count = NSTextField(labelWithString: section.detail)
+        count.font = NSFont.systemFont(ofSize: 11)
+        count.textColor = NSColor.secondaryLabelColor
+        count.alignment = .right
+        count.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        headViews.append(spacer)
+        headViews.append(count)
+
+        let head = NSStackView(views: headViews)
+        head.orientation = .horizontal
+        head.alignment = .centerY
+        head.spacing = 6
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+
+        stack.addArrangedSubview(head)
+
+        if let error = section.error, !error.isEmpty {
+            let line = wrapping(error, size: 11, color: NSColor.systemRed)
+            stack.addArrangedSubview(line)
+            line.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        } else if section.rows.isEmpty {
+            let line = wrapping("没有在跑的会话", size: 11, color: NSColor.tertiaryLabelColor)
+            stack.addArrangedSubview(line)
+            line.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+
+        for row in section.rows {
+            if stack.arrangedSubviews.count > 1 {
+                // A hairline rather than spacing alone: rows differ in height (a
+                // note here, a failure there), and even spacing is not enough to
+                // keep two sessions from reading as one.
+                let rule = NSBox()
+                rule.boxType = .separator
+                stack.addArrangedSubview(rule)
+                rule.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
+            let view = rowView(row)
+            stack.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+
+        head.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        return stack
+    }
+
+    private func rowView(_ row: PanelRowLine) -> NSView {
+        let title = NSTextField(labelWithString: row.title)
+        title.font = NSFont.systemFont(ofSize: 12)
+        title.textColor = NSColor.labelColor
+        title.lineBreakMode = .byTruncatingTail
+
+        var top: [NSView] = [title]
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        top.append(spacer)
+        if let action = row.action {
+            let button = PanelActionButton(title: action.title, target: self, action: #selector(pressAction(_:)))
+            button.bezelStyle = .rounded
+            button.controlSize = .small
+            button.font = NSFont.systemFont(ofSize: 11)
+            button.sessionKey = row.key
+            button.toolTip = action.tooltip
+            // Which command the press writes, carried where the target/action pair
+            // cannot: one selector for both buttons, and no index anywhere.
+            button.identifier = NSUserInterfaceItemIdentifier(action.kind)
+            button.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+            top.append(button)
+        }
+
+        let line = NSStackView(views: top)
+        line.orientation = .horizontal
+        line.alignment = .centerY
+        line.spacing = 8
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 3
+        stack.addArrangedSubview(line)
+
+        let meta = wrapping(row.meta, size: 11, color: NSColor.secondaryLabelColor)
+        stack.addArrangedSubview(meta)
+        meta.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        if let note = row.note, !note.isEmpty {
+            let noteLine = wrapping(note, size: 11, color: row.noteIsFailure ? NSColor.systemRed : NSColor.tertiaryLabelColor)
+            stack.addArrangedSubview(noteLine)
+            noteLine.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+
+        line.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        return stack
+    }
+
+    /// A wrapping label with a stated width.
+    ///
+    /// `byTruncatingTail` on an `NSTextField` means one line whatever the line
+    /// limit says — the detail popup learned that the hard way — so a line that
+    /// must wrap is a wrapping label with a width it was told about.
+    private func wrapping(_ text: String, size: CGFloat, color: NSColor) -> NSTextField {
+        let field = NSTextField(wrappingLabelWithString: text)
+        field.font = NSFont.systemFont(ofSize: size)
+        field.textColor = color
+        field.cell?.wraps = true
+        field.maximumNumberOfLines = 3
+        field.cell?.truncatesLastVisibleLine = true
+        field.preferredMaxLayoutWidth = SessionPanel.width - 60
+        return field
+    }
+
+    // MARK: actions
+
+    /// The one selector behind both buttons; `identifier` says which.
+    @objc private func pressAction(_ sender: PanelActionButton) {
+        let key = sender.sessionKey
+        guard !key.isEmpty else { return }
+        switch sender.identifier?.rawValue ?? "" {
+        case "jump":
+            onSend("session-focus", ["key": key])
+        default:
+            onSend("session-open", ["key": key])
+        }
+        sender.isEnabled = false
+    }
+
+    @objc private func refreshNow() {
+        onSend("refresh", [:])
+    }
+
+    // MARK: headless
+
+    /// `--dump-panel` prints what the panel would contain, from a snapshot, with
+    /// no menu bar and no clicks.
+    func testingSnapshot(state: HubState?) -> [String] {
+        self.state = state
+        if popover.contentViewController == nil {
+            popover.contentViewController = viewController()
+        }
+        renderContent()
+        // Lay it out before reading anything off it: the panel's whole content is
+        // one column, and whether the machines at the bottom are reachable is a
+        // question about geometry rather than about data.
+        popover.contentViewController?.view.layoutSubtreeIfNeeded()
+        let now = Date()
+        let head = panelHeader(state, now: now)
+        var out = ["PANEL \(Int(SessionPanel.width))x\(Int(SessionPanel.height))", "TITLE \(head.title)", "SUBTITLE \(head.subtitle)"]
+        let contentHeight = scroll.documentView?.frame.height ?? 0
+        let viewport = scroll.contentView.bounds.height
+        out.append("SCROLL content=\(Int(contentHeight.rounded())) viewport=\(Int(viewport.rounded()))")
+        for machine in state?.panelMachines ?? [] {
+            let section = panelSection(machine, state: state, now: now)
+            var line = "MACHINE \(section.active ? "*" : " ") \(section.title) \(section.rows.count)"
+            if let badge = section.badge { line += " \(badge)" }
+            if !section.detail.isEmpty { line += " \(section.detail)" }
+            out.append(line)
+            if let error = section.error, !error.isEmpty { out.append("ERROR \(section.title) \(error)") }
+            for row in section.rows {
+                out.append("ROW \(row.key) \(row.title)")
+                if !row.meta.isEmpty { out.append("META \(row.meta)") }
+                if let action = row.action {
+                    out.append("ACTION \(action.kind) \(action.title) \(action.tooltip)")
+                }
+                if let note = row.note, !note.isEmpty { out.append("NOTE \(note)") }
+            }
+        }
+        out.append(footer.isHidden ? "FOOTER hidden" : "FOOTER \(panelFootNote)")
+        return out
+    }
+
+    /// Draw the panel to a PNG, so it can be looked at without a menu bar.
+    func renderSnapshot(state: HubState?, to path: String) -> String? {
+        self.state = state
+        if popover.contentViewController == nil {
+            popover.contentViewController = viewController()
+        }
+        renderContent()
+        guard let view = popover.contentViewController?.view else { return nil }
+        view.frame = NSRect(x: 0, y: 0, width: SessionPanel.width, height: SessionPanel.height)
+        view.layoutSubtreeIfNeeded()
+        let size = view.frame.size
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        guard let data = rep.representation(using: .png, properties: [:]) else { return nil }
+        do {
+            try data.write(to: URL(fileURLWithPath: path))
+        } catch {
+            return nil
+        }
+        return "\(Int(size.width))x\(Int(size.height))"
+    }
+}
+
 // MARK: - Entry point
 
 let arguments = CommandLine.arguments
@@ -998,7 +1773,7 @@ if arguments.contains("--version") {
     exit(0)
 }
 if arguments.contains("--help") {
-    print("usage: SessionHubMenuBar [--dir <dir>] [--host-pid <pid>] [--dump] [--dump-window] [--render <png>] [--version]")
+    print("usage: SessionHubMenuBar [--dir <dir>] [--host-pid <pid>] [--dump] [--dump-window] [--dump-panel] [--render <png>] [--render-panel <png>] [--version]")
     exit(0)
 }
 
@@ -1049,6 +1824,31 @@ if arguments.contains("--dump-window") {
         let state = (try? Data(contentsOf: statePath)).flatMap { try? JSONDecoder().decode(HubState.self, from: $0) }
         let app = MenubarApp(directory: directory, hostPid: nil)
         for line in app.sessionDetailSnapshot(state) {
+            print(line)
+        }
+    }
+    exit(0)
+}
+
+if arguments.contains("--render-panel"), let outIndex = arguments.firstIndex(of: "--render-panel"), outIndex + 1 < arguments.count {
+    MainActor.assumeIsolated {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.accessory)
+        let state = (try? Data(contentsOf: statePath)).flatMap { try? JSONDecoder().decode(HubState.self, from: $0) }
+        let app = MenubarApp(directory: directory, hostPid: nil)
+        let size = app.renderPanel(state, to: arguments[outIndex + 1])
+        print(size == nil ? "RENDER failed" : "RENDER \(size!) \(arguments[outIndex + 1])")
+    }
+    exit(0)
+}
+
+if arguments.contains("--dump-panel") {
+    MainActor.assumeIsolated {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.accessory)
+        let state = (try? Data(contentsOf: statePath)).flatMap { try? JSONDecoder().decode(HubState.self, from: $0) }
+        let app = MenubarApp(directory: directory, hostPid: nil)
+        for line in app.panelSnapshot(state) {
             print(line)
         }
     }
