@@ -132,7 +132,7 @@ const ENVIRONMENTS = {
 };
 
 const snapshot = buildMenubarState({ environments: ENVIRONMENTS, preview: PREVIEW, now: 1234 });
-equal(snapshot.version, 1, "the document is versioned, because the helper is compiled against it");
+equal(snapshot.version, 2, "the document is versioned, because the helper is compiled against it");
 equal(snapshot.generatedAt, 1234, "the caller's clock is what stamps it");
 equal(snapshot.runningCount, 2);
 equal(snapshot.sessions.length, 2);
@@ -155,6 +155,10 @@ equal(snapshot.sessions[0].jump.label, "ChatGPT", "the popup can name where a ju
 equal(snapshot.sessions[0].canOpen, true, "and whether it can be opened from here at all");
 equal(snapshot.sessions[1].canOpen, false, "which a DSH row on another machine cannot");
 equal(snapshot.chats, undefined, "there is no conversation document any more — the ACP half is gone");
+// Version 1 had one machine in it. A Host that cannot sweep — a test, an older
+// composition — must still produce a document the helper draws, which is what
+// this says: no machine rows, and the flat ones unchanged.
+equal(snapshot.machines.length, 0, "without a sweep there are no machine rows, and the flat list is the machine");
 
 const failed = buildMenubarState({
   environments: ENVIRONMENTS,
@@ -166,6 +170,89 @@ equal(failed.runningCount, 0);
 equal(failed.sessions.length, 0);
 equal(failed.active.id, "pro14uu", "but the switcher still knows where the panel is");
 console.log("menubar: snapshot shape, including the unreachable case");
+
+/* ------------------------------------------------------------------ *
+ * 2b. Every machine, which is the whole point of the panel
+ * ------------------------------------------------------------------ */
+
+// The panel shows what is running *everywhere*, so the document carries every
+// machine rather than the one the panel is pointed at. The machine the panel is
+// on is drawn from the live answer in the same publish, never from the sweep's
+// copy of it: two surfaces disagreeing about what is running is the failure this
+// plugin exists to prevent.
+const MACHINES = [
+  {
+    id: "local",
+    kind: "local",
+    label: "本机",
+    alias: null,
+    reachable: true,
+    error: null,
+    // The sweep saw three here, one of which it did not list — `runningCount` is
+    // the count and `sessions` is what fits, which is why both travel.
+    runningCount: 3,
+    cmux: false,
+    at: 1000,
+    sessions: [{ key: "claude:/tmp/stale.jsonl", agent: "claude", agentLabel: "Claude Code", title: "swept" }],
+  },
+  {
+    id: "pro14uu",
+    kind: "remote",
+    label: "pro14",
+    alias: "pro14",
+    reachable: true,
+    error: null,
+    runningCount: 9,
+    cmux: true,
+    at: 900,
+    sessions: [{ key: "dsh:/tmp/elsewhere.jsonl", agent: "dsh", agentLabel: "DSH", title: "elsewhere" }],
+  },
+  {
+    id: "pro22",
+    kind: "remote",
+    label: "pro22",
+    alias: "pro22",
+    reachable: false,
+    error: "ssh: connect to host pro22 port 22: Operation timed out",
+    runningCount: 0,
+    cmux: false,
+    at: 800,
+    sessions: [],
+  },
+];
+
+const swept = buildMenubarState({ environments: ENVIRONMENTS, preview: PREVIEW, machines: MACHINES, now: 4321 });
+equal(swept.machines.length, 3, "every machine is listed, not just the active one");
+equal(swept.machines[0].active, false, "the machine the panel is not on is not called active");
+equal(swept.machines[1].active, true, "the one it is on is");
+equal(swept.machines[1].sessions.length, 2, "and it is drawn from the live answer, not the sweep's copy");
+equal(swept.machines[1].sessions[0].key, "claude:/tmp/a.jsonl", "which is the same rows the flat list has");
+equal(swept.machines[1].runningCount, 2, "with the live count");
+equal(swept.machines[1].cmux, true, "and the live machine facts, which decide the words on its buttons");
+equal(swept.machines[1].at, 4321, "stamped now, because that is when its rows were read");
+equal(swept.machines[0].sessions[0].title, "swept", "another machine keeps the rows the sweep read for it");
+equal(swept.machines[0].runningCount, 3, "and how many there were, which is not always how many are listed");
+equal(swept.machines[0].at, 1000, "with the time they were read, so the surface can say how old they are");
+equal(swept.machines[0].sessions[0].jump, null, "a row without a jump is null rather than absent");
+equal(swept.machines[0].sessions[0].canOpen, false, "and the row fields are copied the same way for every machine");
+// A machine that is down is a row too. "Unreachable" and "not in the list" are
+// different facts, and only one of them is answered by showing nothing.
+equal(swept.machines[2].reachable, false, "a machine that cannot be reached is still listed");
+equal(swept.machines[2].error, "ssh: connect to host pro22 port 22: Operation timed out", "with the reason it could not be");
+equal(swept.machines[2].runningCount, 0, "and no invented rows for it");
+
+// The live read failing must not take the other machines off the surface.
+const sweptFailed = buildMenubarState({
+  environments: ENVIRONMENTS,
+  preview: { ok: false, error: "cannot reach pro14" },
+  machines: MACHINES,
+  now: 5000,
+});
+equal(sweptFailed.error, "cannot reach pro14", "the failure is still the flat error");
+equal(sweptFailed.machines.length, 3, "and the machines the sweep read are still there");
+equal(sweptFailed.machines[1].sessions.length, 1, "with the active one falling back to what the sweep saw");
+equal(sweptFailed.machines[1].runningCount, 9, "including how many it saw");
+console.log("menubar: every machine, with the active one drawn live");
 
 /* ------------------------------------------------------------------ *
  * 2a. A session that is opening, and one that failed to open
@@ -301,6 +388,45 @@ if (!isDarwin) {
   const spawned = [];
   const killed = [];
   const problems = [];
+  /**
+   * Every sweep this bridge asked the Host for.
+   *
+   * The sweep is a Host dep rather than an op because it borrows the Host's
+   * machine bindings for its whole length — which machine the panel is on lives
+   * in module state — so what the menu bar can be held to here is when it asks
+   * for one, and with what urgency.
+   */
+  const sweeps = [];
+  let sweepFails = false;
+  const MACHINE_ROWS = [
+    {
+      id: "local",
+      kind: "local",
+      label: "本机",
+      alias: null,
+      reachable: true,
+      error: null,
+      runningCount: 1,
+      cmux: false,
+      at: 11,
+      sessions: [{ key: "local:/tmp/only.jsonl", agent: "claude", agentLabel: "Claude Code", title: "swept here" }],
+    },
+    {
+      // The machine the panel is on, as the sweep saw it a moment ago: it looked
+      // unreachable then. The live answer below says otherwise, and the live
+      // answer is what the surface must show.
+      id: "pro14uu",
+      kind: "remote",
+      label: "pro14",
+      alias: "pro14",
+      reachable: false,
+      error: "timed out a moment ago",
+      runningCount: 0,
+      cmux: false,
+      at: 12,
+      sessions: [],
+    },
+  ];
 
   // A window that takes its time. This is not a hypothetical: a cmux that has to
   // start waits up to fifteen seconds before it is usable, and it is the case
@@ -331,6 +457,11 @@ if (!isDarwin) {
         return { ok: true };
       },
       environmentInfo: () => ENVIRONMENTS,
+      sweep: async (options = {}) => {
+        sweeps.push({ force: options.force === true, at: Date.now() });
+        if (sweepFails) throw new Error("a machine took too long");
+        return MACHINE_ROWS;
+      },
       ensureHelper: async () => ({ ok: true, binary: join(dir, "fake-helper"), built: false }),
       spawnHelper: (binary, spawnedDir, hostPid, spawnPaths) => {
         spawned.push({ binary, spawnedDir, hostPid, spawnPaths });
@@ -371,6 +502,27 @@ if (!isDarwin) {
   equal(written.sessions[1].blocked.clientOwned, true, "including the reason a row has no button");
   console.log("menubar: the bridge publishes the sessions the popup details");
 
+  /* ---- every machine, which is the panel's whole subject ---- */
+  equal(written.version, 2, "the document says which shape it is, because the helper is compiled against it");
+  equal(written.machines.length, 2, "every machine the Host swept must reach the helper");
+  ok(
+    sweeps.length > 0 && sweeps.every((sweep) => sweep.force === false),
+    "a publish takes the sweep the Host already has rather than forcing a fresh one every two seconds",
+  );
+  const sweptLocal = written.machines.find((machine) => machine.id === "local");
+  equal(sweptLocal.sessions[0].title, "swept here", "another machine keeps the rows the sweep read for it");
+  equal(sweptLocal.active, false, "and is not called the active one");
+  const sweptActive = written.machines.find((machine) => machine.id === "pro14uu");
+  equal(sweptActive.active, true, "the machine the panel is on is the active one");
+  equal(sweptActive.sessions.length, 2, "and is drawn from the live answer, not the sweep's stale copy of it");
+  equal(
+    sweptActive.error,
+    null,
+    "so a machine the sweep called unreachable a moment ago is not called unreachable once it answers",
+  );
+  equal(sweptActive.reachable, true, "the live read is the truth for the machine the panel is on");
+  console.log("menubar: every machine reaches the helper, with the active one drawn live");
+
   // The window-opening command, end to end through the file protocol.
   await writeFile(paths.command, JSON.stringify({ action: "session-open", key: "claude:/tmp/a.jsonl", seq: 200 }), "utf8");
   ok(
@@ -399,6 +551,17 @@ if (!isDarwin) {
   const applied = seen.find((payload) => payload.op === "environment");
   equal(applied.id, "pro14uu", "and name the machine that was chosen");
   ok(await waitFor(() => missing(paths.command), "the command file to be consumed"), "the command must be consumed");
+
+  // A switch earns a fresh sweep: the machine just left has to be read again to
+  // stay on the list with an honest count, and the one just entered must not be
+  // described by a sweep from before the click.
+  ok(
+    await waitFor(
+      () => sweeps.some((sweep) => sweep.force === true),
+      "the forced sweep a switch asks for",
+    ),
+    "switching machines must ask for a fresh sweep, not leave the other machine on a stale count",
+  );
 
   /* ---- the slow open, which is the bug this shape exists to prevent ---- */
   // A cmux that has to be started waits up to fifteen seconds. It must not be
@@ -488,15 +651,43 @@ if (!isDarwin) {
   );
   console.log("menubar: a slow open, a duplicate click, a failed open, and the channel staying open");
 
-  // A refresh asks for nothing but a fresh snapshot.
+  // A refresh asks for nothing but a fresh snapshot — and, because someone
+  // clicked it, for a fresh *sweep*: the numbers being wrong is the reason the
+  // click happened, and a five-second-old cache is not a refresh.
   const beforeRefresh = seen.filter((payload) => payload.op === "environment").length;
-  await writeFile(paths.command, JSON.stringify({ action: "refresh", seq: 300 }), "utf8");
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  const forcedBefore = sweeps.filter((sweep) => sweep.force === true).length;
+  await writeFile(paths.command, JSON.stringify({ action: "refresh", seq: 500 }), "utf8");
+  ok(
+    await waitFor(
+      () => sweeps.filter((sweep) => sweep.force === true).length > forcedBefore,
+      "the forced sweep a refresh asks for",
+    ),
+    "a refresh must force a sweep, or it would answer with the cache it was asked to replace",
+  );
   equal(
     seen.filter((payload) => payload.op === "environment").length,
     beforeRefresh,
     "a refresh must not switch anything",
   );
+
+  // And the sweep failing is not the bridge failing: the machines the last sweep
+  // read stay on the surface, and the reason goes to the log. A sweep spans
+  // machines the Host may not be able to reach, so this is a normal Tuesday
+  // rather than an exception.
+  const problemsBefore = problems.length;
+  const forcedNow = sweeps.filter((sweep) => sweep.force === true).length;
+  sweepFails = true;
+  await writeFile(paths.command, JSON.stringify({ action: "refresh", seq: 501 }), "utf8");
+  ok(
+    await waitFor(
+      () => sweeps.filter((sweep) => sweep.force === true).length > forcedNow && problems.length > problemsBefore,
+      "the failing sweep to be reported and the refresh to still be answered",
+    ),
+    "a sweep that throws must be reported rather than silently swallowing the menu bar's rows",
+  );
+  const surviving = JSON.parse(await readFile(paths.state, "utf8"));
+  equal(surviving.machines.length, 2, "and the machines the last good sweep read must still be published");
+  sweepFails = false;
 
   // A stale command is consumed and dropped rather than re-read forever.
   await writeFile(paths.command, JSON.stringify({ action: "environment", id: "local", seq: 5 }), "utf8");

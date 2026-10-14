@@ -98,17 +98,15 @@ export function menubarPaths(dir) {
 }
 
 /**
- * Fold the op answers into the one document the helper reads.
+ * One session row, as the helper's vocabulary has it.
  *
- * The sessions are copied field by field rather than spread, because this file
- * is the helper's whole vocabulary: a field that is not listed here does not
- * exist as far as the menu is concerned, and a stray large one (a preview's
- * `input` / `output`, say) would be rewritten every two seconds for nothing.
- *
+ * Copied field by field rather than spread, because this file *is* the helper's
+ * whole vocabulary: a field that is not listed here does not exist as far as the
+ * menu is concerned, and a stray large one (a preview's `input` / `output`, say)
+ * would be rewritten every two seconds for nothing.
  */
-export function buildMenubarState({ environments, preview, opening, failures, now = Date.now() }) {
-  const failed = preview?.ok === false;
-  const sessions = (failed ? [] : (preview?.sessions ?? [])).map((session) => ({
+function sessionRow(session) {
+  return {
     key: session.key ?? null,
     agent: session.agent ?? null,
     agentLabel: session.agentLabel ?? null,
@@ -136,18 +134,67 @@ export function buildMenubarState({ environments, preview, opening, failures, no
     model: session.model ?? null,
     at: session.at ?? null,
     pending: session.pending ?? null,
-  }));
+  };
+}
+
+/**
+ * Fold the op answers into the one document the helper reads.
+ *
+ * Two shapes of the same rows, on purpose. The flat `sessions` are the machine
+ * the panel is pointed at — what the menu and the detail popup have always read
+ * — and `machines` is every machine, which is what the panel shows: the menu bar
+ * is the one surface that can answer "what is running everywhere" without anyone
+ * switching between machines to ask.
+ *
+ * The machine the panel is on appears in `machines` with the **live** rows from
+ * above rather than the sweep's copy of them. Both are the same Host code, but
+ * one is a few seconds older, and a status bar disagreeing with the window
+ * behind it about what is running is exactly the failure this plugin exists to
+ * prevent.
+ */
+export function buildMenubarState({ environments, preview, machines, opening, failures, now = Date.now() }) {
+  const failed = preview?.ok === false;
+  const active = environments?.active ?? null;
+  const activeId = active?.id ?? null;
+  const sessions = (failed ? [] : (preview?.sessions ?? [])).map(sessionRow);
+
+  const listed = (Array.isArray(machines) ? machines : []).map((machine) => {
+    const mine = machine?.id === activeId;
+    const rows = mine && !failed ? sessions : (machine?.sessions ?? []).map(sessionRow);
+    return {
+      id: machine?.id ?? null,
+      kind: machine?.kind ?? null,
+      label: machine?.label ?? null,
+      alias: machine?.alias ?? null,
+      active: mine,
+      // The live read is the truth for the machine the panel is on: a machine the
+      // sweep gave up on a moment ago and that has answered since is not down.
+      reachable: mine && !failed ? true : machine?.reachable === true,
+      // Which machine is down, and why, in the probe's own words: a machine that
+      // is unreachable and a machine that is missing from the list are different
+      // facts, and only one of them is answered by showing nothing.
+      error: mine && !failed ? null : (machine?.reachable === true ? null : (machine?.error ?? null)),
+      cmux: mine && !failed ? preview?.cmux === true : machine?.cmux === true,
+      runningCount: mine && !failed ? (preview?.runningCount ?? rows.length) : (machine?.runningCount ?? rows.length),
+      at: mine && !failed ? now : (machine?.at ?? null),
+      sessions: rows,
+    };
+  });
+
   return {
-    version: 1,
+    // 2: the machine list arrived. The flat fields below are unchanged, so a
+    // helper that only understands them still draws the machine it always did.
+    version: 2,
     // Whether cmux is on this machine, which is what decides the *word* on the
     // open button: "在 cmux 中打开" is a different promise from "在终端里继续",
     // and only the Host can tell which one it can keep.
     cmux: preview?.cmux === true,
     generatedAt: now,
-    active: environments?.active ?? null,
+    active,
     environments: environments?.environments ?? [],
     runningCount: failed ? 0 : (preview?.runningCount ?? sessions.length),
     sessions,
+    machines: listed,
     // An unreachable machine is stated, never drawn as an empty one.
     error: failed ? (preview.error ?? "the preview failed") : null,
     // A session being opened right now, and one that failed to open. Without
@@ -378,22 +425,56 @@ export function startMenubar(ctx, config, deps = {}) {
   let openInFlight = null;
   /** Sessions that failed to open, by key, until one succeeds. */
   const failures = new Map();
+  /**
+   * The last full sweep of every machine.
+   *
+   * Held so that a publish which could not take a new one — a sweep still
+   * running, a Host that threw — still has the other machines to draw. The rows
+   * carry their own snapshot time, so a surface can say how old they are instead
+   * of presenting them as right now.
+   */
+  let lastMachines = null;
 
   const report = (reason) => {
     if (typeof onProblem === "function") onProblem(reason);
   };
 
-  const publish = async () => {
+  /**
+   * Every machine's rows, or null when this Host cannot sweep.
+   *
+   * The sweep is asked for rather than driven from here: it borrows the Host's
+   * machine bindings for its whole length, so it is the Host that has to
+   * serialize it against the panel's own reads. Failing is not fatal — the panel
+   * still shows the machine the panel is on, which is exactly what this surface
+   * did before it could show the others.
+   */
+  const machinesNow = async (force) => {
+    if (typeof deps.sweep !== "function") return null;
+    try {
+      return await deps.sweep({ force });
+    } catch (error) {
+      report(`menu bar could not read every machine: ${String(error?.message ?? error)}`);
+      return null;
+    }
+  };
+
+  const publish = async (options = {}) => {
     if (stopped || publishing) return;
     publishing = true;
     try {
       const environments = typeof environmentInfo === "function" ? environmentInfo() : null;
       const preview = typeof dispatch === "function" ? await dispatch({ op: "preview" }, ctx) : null;
+      const swept = await machinesNow(options.force === true);
+      if (swept !== null) lastMachines = swept;
       await writeMenubarState(
         paths,
         buildMenubarState({
           environments,
           preview,
+          // The last sweep, when this publish could not afford a new one: a
+          // machine that is down must not take the other machines' rows off the
+          // surface with it.
+          machines: swept ?? lastMachines,
           opening: openInFlight,
           failures: [...failures.values()],
           now: Date.now(),
@@ -405,6 +486,7 @@ export function startMenubar(ctx, config, deps = {}) {
       const failed = buildMenubarState({
         environments: null,
         preview: { ok: false, error: String(error?.message ?? error) },
+        machines: lastMachines,
         now: Date.now(),
       });
       try {
@@ -545,7 +627,15 @@ export function startMenubar(ctx, config, deps = {}) {
     }
     // Every command is answered by a fresh snapshot: the window that asked for
     // it should not have to wait out the whole interval to see the effect.
-    void publish();
+    //
+    // Two of them also earn a fresh *sweep*, which is the expensive half. A
+    // refresh is someone saying the numbers are wrong, and a switch changes which
+    // machine is active — so the machine just left has to be read again to stay
+    // on the list, and the one just entered must not be shown from the sweep that
+    // described it a moment ago. A jump or an open needs neither: both are about
+    // a row that is already drawn.
+    const reSweep = command.action === "refresh" || command.action === "environment";
+    void publish({ force: reSweep });
   };
 
   const begin = async () => {

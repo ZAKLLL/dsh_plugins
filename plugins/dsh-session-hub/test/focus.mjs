@@ -55,12 +55,20 @@ await writeFile(
 );
 await chmod(join(fakeBin, "open"), 0o755);
 
-// ---- the four sessions, and the four answers they stand for ------------
+// ---- the sessions, and the answers they stand for ----------------------
 
 /** cmux-hosted: a record that names this pid but not this session id. */
 const STAMP_KEY_PID = 41234;
 /** Owned by an application: no cmux record at all, ancestors inside a `.app`. */
 const STAMP_KEY_APP = 41500;
+/** Started from a shell prompt: Terminal.app, with a tab of its own. */
+const STAMP_KEY_TTY = 41600;
+/** The same, in iTerm2, which selects a session rather than a tab. */
+const STAMP_KEY_ITERM = 41605;
+/** The same, in a terminal that cannot be told *which* tab to show. */
+const STAMP_KEY_WARP = 41610;
+/** Terminal.app owns the process, but it holds no terminal device. */
+const STAMP_KEY_NO_TTY = 41620;
 /** Running with nothing that owns a window: a bare child of launchd. */
 const STAMP_KEY_BARE = 51500;
 /** Running on another machine, which cmux launched and still has a record for. */
@@ -93,6 +101,63 @@ await chmod(join(fakeBin, "cmux"), 0o755);
 process.env.CMUX_BUNDLED_CLI_PATH = join(fakeBin, "cmux");
 process.env.PATH = `${fakeBin}:${process.env.PATH}`;
 
+// ---- the terminals, scripted rather than driven ------------------------
+//
+// `osascript` is a fake on `PATH`, exactly like `open`: the only way to assert
+// what a jump *told the terminal to do* without a real Terminal window coming to
+// the front on someone's screen. Its behaviour is switched by a mode file, so
+// the three answers that matter — selected, gone, refused — are all reachable.
+
+const osascriptMode = join(home, "osascript-mode");
+await writeFile(osascriptMode, "selected", "utf8");
+await writeFile(
+  join(fakeBin, "osascript"),
+  [
+    "#!/bin/sh",
+    `printf 'osascript %s\\n' "$(printf '%s' "$2" | tr '\\n' ';')" >> ${JSON.stringify(log)}`,
+    `mode=$(cat ${JSON.stringify(osascriptMode)} 2>/dev/null)`,
+    'case "$mode" in',
+    "  not-found) printf 'not-found\\n'; exit 0;;",
+    '  denied) printf \'execution error: Not authorized to send Apple events. (-1743)\\n\' >&2; exit 1;;',
+    "  *) printf 'selected\\n'; exit 0;;",
+    "esac",
+    "",
+  ].join("\n"),
+  "utf8",
+);
+await chmod(join(fakeBin, "osascript"), 0o755);
+
+/** An application bundle with a name, so `owningApplication` can walk into it. */
+async function fakeBundle(name, bundleId) {
+  const path = join(home, "Applications", `${name}.app`);
+  await mkdir(join(path, "Contents"), { recursive: true });
+  await writeFile(
+    join(path, "Contents", "Info.plist"),
+    ['<?xml version="1.0" encoding="UTF-8"?>', "<plist version=\"1.0\"><dict>", "<key>CFBundleIdentifier</key>", `<string>${bundleId}</string>`, "</dict></plist>", ""].join("\n"),
+    "utf8",
+  );
+  return path;
+}
+
+const TERMINAL_APP = await fakeBundle("Terminal", "com.apple.Terminal");
+const ITERM_APP = await fakeBundle("iTerm", "com.googlecode.iterm2");
+/** A terminal with no scripting dictionary: it can only be raised. */
+const WARP_APP = await fakeBundle("Warp", "dev.warp.Warp-Stable");
+
+/**
+ * One terminal window as the family tree reports it: the application, the shell
+ * it started, and the agent that shell is running. The bundle is what
+ * `owningApplication` finds on the way up; the shell is why it is not the agent
+ * itself.
+ */
+function terminalChain(label, appPath, appPid, shellPid, agentPid, suffix) {
+  return [
+    `${appPid}  1  ${appPath}/Contents/MacOS/${label}`,
+    `${shellPid}  ${appPid}  /bin/zsh`,
+    `${agentPid}  ${shellPid}  /bin/sh ${join(fakeBin, "claude")} --resume ${STAMP}${suffix}`,
+  ];
+}
+
 /** The Codex CLI inside ChatGPT.app, as the real machine was measured to have it. */
 const CHATGPT_PID = 40001;
 const NODE_PID = 40002;
@@ -104,6 +169,22 @@ const ancestryText = [
   `${STAMP_KEY_APP}  ${NODE_PID}  /bin/sh ${join(fakeBin, "claude")} --resume ${STAMP}-app`,
   `${STAMP_KEY_REMOTE}  ${NODE_PID}  /bin/sh ${join(fakeBin, "claude")} --resume ${STAMP}-remote`,
   `${STAMP_KEY_BARE}  1  /bin/sh ${join(fakeBin, "claude")} --resume ${STAMP}-bare`,
+  ...terminalChain("Terminal", TERMINAL_APP, 42001, 42002, STAMP_KEY_TTY, "-tty"),
+  ...terminalChain("iTerm", ITERM_APP, 42101, 42102, STAMP_KEY_ITERM, "-iterm"),
+  ...terminalChain("Warp", WARP_APP, 42201, 42202, STAMP_KEY_WARP, "-warp"),
+  ...terminalChain("Terminal", TERMINAL_APP, 42301, 42302, STAMP_KEY_NO_TTY, "-no-tty"),
+].join("\n");
+
+/**
+ * Which terminal device each process holds. `STAMP_KEY_NO_TTY` is deliberately
+ * missing, and so is `STAMP_KEY_BARE`: no controlling terminal is a real answer.
+ */
+const ttyText = [
+  "    1 ??",
+  "  400 ??",
+  `${STAMP_KEY_TTY} ttys009`,
+  `${STAMP_KEY_ITERM} ttys011`,
+  `${STAMP_KEY_WARP} ttys012`,
 ].join("\n");
 
 const processText = [
@@ -111,6 +192,10 @@ const processText = [
   `${STAMP_KEY_APP} 00:07 1.5 2048 /bin/sh ${join(fakeBin, "claude")} --resume ${STAMP}-app`,
   `${STAMP_KEY_REMOTE} 00:07 1.5 2048 /bin/sh ${join(fakeBin, "claude")} --resume ${STAMP}-remote`,
   `${STAMP_KEY_BARE} 00:07 1.5 2048 /bin/sh ${join(fakeBin, "claude")} --resume ${STAMP}-bare`,
+  `${STAMP_KEY_TTY} 00:07 1.5 2048 /bin/sh ${join(fakeBin, "claude")} --resume ${STAMP}-tty`,
+  `${STAMP_KEY_ITERM} 00:07 1.5 2048 /bin/sh ${join(fakeBin, "claude")} --resume ${STAMP}-iterm`,
+  `${STAMP_KEY_WARP} 00:07 1.5 2048 /bin/sh ${join(fakeBin, "claude")} --resume ${STAMP}-warp`,
+  `${STAMP_KEY_NO_TTY} 00:07 1.5 2048 /bin/sh ${join(fakeBin, "claude")} --resume ${STAMP}-no-tty`,
 ].join("\n");
 
 const mod = await import("../index.js");
@@ -163,14 +248,16 @@ function claudeFixture(sessionId, cwd) {
 }
 
 const realExec = localHost.exec;
-/** The scripted machine: a process table, a family tree, and nothing else faked. */
+/** The scripted machine: a process table, a family tree, a tty table. */
 const scripted = (extra = {}) => ({
   ...localHost,
   processes: async () => parseProcesses(processText),
-  exec: async (command, options) =>
-    String(command).includes("pid=,ppid=,args=")
-      ? { stdout: ancestryText, stderr: "" }
-      : realExec(command, options),
+  exec: async (command, options) => {
+    const text = String(command);
+    if (text.includes("pid=,ppid=,args=")) return { stdout: ancestryText, stderr: "" };
+    if (text.includes("pid=,tty=")) return { stdout: ttyText, stderr: "" };
+    return realExec(command, options);
+  },
   ...extra,
 });
 
@@ -181,8 +268,15 @@ const remote = {
   kind: "remote",
   label: "远端的假机器",
   exec: async (command, options) => {
-    if (String(command).includes("pid=,ppid=,args=")) {
-      await appendFile(log, "remote-ancestry\n", "utf8");
+    const text = String(command);
+    // Neither question is about the other machine's windows, and this machine is
+    // the one that would answer with a stranger's pid.
+    for (const [needle, marker] of [
+      ["pid=,ppid=,args=", "remote-ancestry"],
+      ["pid=,tty=", "remote-tty"],
+    ]) {
+      if (!text.includes(needle)) continue;
+      await appendFile(log, `${marker}\n`, "utf8");
       throw new Error("a remote pid has no window on this machine");
     }
     return realExec(command, options);
@@ -191,8 +285,11 @@ const remote = {
 
 mod.setHost(scripted());
 
+/** Which answer the fake `osascript` gives next. */
+const setOsascript = (mode) => writeFile(osascriptMode, mode, "utf8");
+
 try {
-  for (const suffix of ["", "-app", "-remote", "-bare"]) {
+  for (const suffix of ["", "-app", "-remote", "-bare", "-tty", "-iterm", "-warp", "-no-tty"]) {
     await writeFile(join(claudeDir, `${STAMP}${suffix}.jsonl`), claudeFixture(`${STAMP}${suffix}`, projectDir), "utf8");
   }
 
@@ -233,7 +330,32 @@ try {
   // Running, but nothing owns a window. No button, because there is nowhere to go.
   assert.equal(bare.jump ?? null, null, "a running session with no window must offer no jump");
   assert.equal(bare.ways?.some((way) => way.id === "focus") ?? false, false, "and must not be offered the way");
+
+  // Started from a shell prompt: the terminal *tab*, not just Terminal.app.
+  const byTty = byKey(`${STAMP}-tty`);
+  const byIterm = byKey(`${STAMP}-iterm`);
+  const byWarp = byKey(`${STAMP}-warp`);
+  const noTty = byKey(`${STAMP}-no-tty`);
+  assert.ok(byTty && byIterm && byWarp && noTty, "the terminal fixtures must be listed too");
+  assert.equal(byTty.jump?.kind, "terminal", `a shell-started session jumps to its tab: ${JSON.stringify(byTty.jump)}`);
+  assert.equal(byTty.jump?.label, "Terminal", "and the button says which terminal");
+  assert.equal(byTty.jump?.tty, "/dev/ttys009", "with the device the process holds, built as AppleScript spells it");
+
+  // The same fact, in a terminal whose scripting dictionary is different.
+  assert.equal(byIterm.jump?.kind, "terminal", `iTerm is a tab too: ${JSON.stringify(byIterm.jump)}`);
+  assert.equal(byIterm.jump?.label, "iTerm", "named by its bundle");
+
+  // A terminal that cannot be told which tab: the destination is the application,
+  // and saying anything else would be a lie about what the button does.
+  assert.equal(byWarp.jump?.kind, "app", `an unscriptable terminal is an app jump: ${JSON.stringify(byWarp.jump)}`);
+  assert.equal(byWarp.jump?.label, "Warp", "named the same way");
+
+  // Terminal.app owns it, but the process has no controlling terminal — a
+  // terminal device invented from nothing would be a button that goes nowhere.
+  assert.equal(noTty.jump?.kind, "app", `no tty means no tab: ${JSON.stringify(noTty.jump)}`);
+  assert.equal(noTty.jump?.tty ?? null, null, "and no device may be invented");
   console.log("jump target: cmux by pid, then the owning app, and nothing when neither exists");
+  console.log("jump target: the tab a shell-started session holds, or the app, and never a made-up device");
 
   // ---- going there: cmux --------------------------------------------
   await clearCalls();
@@ -258,6 +380,71 @@ try {
   assert.equal(toApp.terminal, null, "a jump never names a terminal");
   assert.match(await calls(), /open -a ChatGPT/, "the app must be brought forward by name");
   console.log("jump: open -a ChatGPT, and no terminal");
+
+  // ---- going there: the tab the agent is running in -------------------
+  //
+  // The point of the whole tty read: Terminal.app with eleven tabs open is not a
+  // destination. The device is what says *which* one, and it is passed to the
+  // terminal as the thing to select.
+  await clearCalls();
+  await setOsascript("selected");
+  const toTty = await call({ op: "open", key: byTty.key, via: "focus" });
+  assert.equal(toTty.ok ?? true, true, `focusing a tab must answer: ${toTty.error ?? ""}`);
+  assert.equal(toTty.kind, "focus", "a tab is a jump like any other");
+  assert.equal(toTty.via, "tty", "selected through the terminal's own scripting, not raised");
+  assert.equal(toTty.tty, "/dev/ttys009", "at the device the process holds");
+  assert.equal(toTty.label, "Terminal", "and it still says which application");
+  const ttyCalls = await calls();
+  assert.match(ttyCalls, /osascript .*\/dev\/ttys009/, `the device must be what is selected:\n${ttyCalls}`);
+  assert.match(
+    ttyCalls,
+    /com\.apple\.Terminal/,
+    `addressed by bundle id, so a second copy or a renamed bundle cannot be driven:\n${ttyCalls}`,
+  );
+  assert.match(ttyCalls, /selected tab of w/, `and it must select the tab, not just the window:\n${ttyCalls}`);
+  assert.doesNotMatch(ttyCalls, /(^|\n)open /, `nothing may be launched by a jump:\n${ttyCalls}`);
+  console.log("jump: a shell-started session is selected by its device, and nothing is launched");
+
+  // iTerm wants a session selected rather than a tab, so the script is a
+  // different one — and the dictionary is addressed by its own bundle id.
+  await clearCalls();
+  const toIterm = await call({ op: "open", key: byIterm.key, via: "focus" });
+  assert.equal(toIterm.via, "tty", `iTerm is a tab jump as well: ${JSON.stringify(toIterm)}`);
+  assert.equal(toIterm.tty, "/dev/ttys011", "at its own device");
+  const itermCalls = await calls();
+  assert.match(itermCalls, /com\.googlecode\.iterm2/, `iTerm must be addressed as itself:\n${itermCalls}`);
+  assert.match(itermCalls, /select s/, `and a session must be selected:\n${itermCalls}`);
+  console.log("jump: iTerm is asked for the session, not the tab");
+
+  // The tab is gone — closed, or the device was reused. A jump that silently did
+  // nothing is the one outcome this op exists to prevent.
+  await clearCalls();
+  await setOsascript("not-found");
+  const gone = await call({ op: "open", key: byTty.key, via: "focus" });
+  assert.equal(gone.ok ?? true, true, "a missing tab is still an answer");
+  assert.equal(gone.kind, "focus-unavailable", `and it says so: ${JSON.stringify(gone)}`);
+  assert.match(String(gone.reason), /标签页/, "with a reason a person can act on");
+  assert.doesNotMatch(await calls(), /(^|\n)open /, "and nothing is launched as a consolation prize");
+
+  // Automation refused, which is what the very first jump on a machine that has
+  // never granted it looks like. The refusal has to travel as the reason.
+  await clearCalls();
+  await setOsascript("denied");
+  const denied = await call({ op: "open", key: byTty.key, via: "focus" });
+  assert.equal(denied.kind, "focus-unavailable", `a refused jump must be reported: ${JSON.stringify(denied)}`);
+  assert.match(String(denied.reason), /Not authorized/, "with the terminal's own words, not a shrug");
+  await setOsascript("selected");
+
+  // A terminal with no scripting dictionary: raising the application is the
+  // honest version of this jump, and no script may be attempted for it.
+  await clearCalls();
+  const toWarp = await call({ op: "open", key: byWarp.key, via: "focus" });
+  assert.equal(toWarp.kind, "focus", "an unscriptable terminal is still a jump");
+  assert.equal(toWarp.via, "app", "through the application, which is all it can be");
+  const warpCalls = await calls();
+  assert.match(warpCalls, /open -a Warp/, `the application must be raised:\n${warpCalls}`);
+  assert.doesNotMatch(warpCalls, /osascript/, `nothing may be scripted for it:\n${warpCalls}`);
+  console.log("jump: a terminal that cannot be scripted is raised, and nothing pretends otherwise");
 
   // ---- nowhere to go: nothing happens, and says so -------------------
   await clearCalls();
@@ -289,6 +476,7 @@ try {
   assert.equal(remoteSession.jump?.workspaceId, "W-BY-SESSION", "at the workspace cmux named");
   const remoteCalls = await calls();
   assert.doesNotMatch(remoteCalls, /remote-ancestry/, `a remote machine must not be asked for its window:\n${remoteCalls}`);
+  assert.doesNotMatch(remoteCalls, /remote-tty/, `nor for a device on it:\n${remoteCalls}`);
   assert.doesNotMatch(remoteCalls, /(^|\n)open /, `and no app may be activated for it:\n${remoteCalls}`);
   console.log("jump: a remote pid is never matched against this machine's cmux records");
 } finally {

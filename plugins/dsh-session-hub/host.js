@@ -190,6 +190,47 @@ export function owningApplication(ancestry, pid) {
 }
 
 /**
+ * Which terminal device each process is attached to, in one command.
+ *
+ * This is the other half of "which window is this". `owningApplication` says
+ * which *application* owns a process, and on a machine with eleven Terminal tabs
+ * that is not yet an answer — every one of them belongs to Terminal.app. The
+ * controlling terminal is the tab: it is the one handle both Terminal and iTerm
+ * will match on, and it is what makes a jump land on the session rather than on
+ * the window that happens to be in front.
+ *
+ * `ps -eo pid=,tty=` prints identically on macOS and Linux; a process with no
+ * controlling terminal (a daemon, or anything launchd started) reports `??`.
+ */
+export const TTY_COMMAND = "ps -eo pid=,tty= 2>/dev/null";
+
+/**
+ * Parse `ps -eo pid=,tty=` into `pid -> "/dev/<tty>"`.
+ *
+ * The device path is built here rather than by each caller because that is the
+ * form both terminals' scripting dictionaries compare against. `??`, `-` and an
+ * empty field all mean "no controlling terminal" and are left out of the table
+ * rather than given a made-up device: a jump built on one would be a jump to
+ * nowhere, offered as a button.
+ *
+ * @param {string} text
+ * @returns {Map<number, string>}
+ */
+export function parseTtyTable(text) {
+  const rows = new Map();
+  for (const line of String(text ?? "").split("\n")) {
+    const match = /^\s*(\d+)\s+(\S*)\s*$/.exec(line);
+    if (match === null) continue;
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const tty = match[2];
+    if (tty === "" || tty === "??" || tty === "?" || tty === "-") continue;
+    rows.set(pid, tty.startsWith("/dev/") ? tty : `/dev/${tty}`);
+  }
+  return rows;
+}
+
+/**
  * One process's working directory, portably enough for both ends.
  *
  * `/proc` first, because it is free and present on the machines this connects

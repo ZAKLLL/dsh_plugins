@@ -254,6 +254,20 @@ export function setEnvironmentScope(scope) {
   environmentScope = scope ?? null;
 }
 
+/**
+ * The scope in force, so a caller that only *borrows* the bindings can put back
+ * exactly what it found.
+ *
+ * The menu bar's sweep reads every machine in turn, which means moving these
+ * bindings under a panel someone may be using. Restoring the value rather than
+ * re-deriving it is what keeps "borrowed" and "never touched" the same thing —
+ * including the distinction between *local* (`null`) and a remote machine whose
+ * home happens to be this one.
+ */
+export function currentEnvironmentScope() {
+  return environmentScope;
+}
+
 /** The active environment's home directory. */
 export const home = () => environmentScope?.home ?? localHome();
 

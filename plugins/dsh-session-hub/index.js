@@ -33,6 +33,7 @@ import geminiSource from "./sources/gemini.js";
 import piSource from "./sources/pi.js";
 import opencodeSource from "./sources/opencode.js";
 import {
+  currentEnvironmentScope,
   decodeZstdFrames,
   dshHome,
   handoffPrompt,
@@ -44,18 +45,20 @@ import {
   setEnvironmentScope,
   toMs,
 } from "./shared.js";
-import { accessSync, constants as fsConstants } from "node:fs";
+import { accessSync, constants as fsConstants, readFileSync } from "node:fs";
 import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import {
   ANCESTRY_COMMAND,
+  TTY_COMMAND,
   createRemoteHost,
   localHost,
   owningApplication,
   parseAncestry,
   parseProcesses,
+  parseTtyTable,
 } from "./host.js";
 import { shq } from "./ssh.js";
 import { startMenubar } from "./menubar.js";
@@ -469,26 +472,101 @@ async function ancestryOf() {
 }
 
 /**
+ * Which terminal device each process holds, cached like the family tree.
+ *
+ * A tty is a property of "a terminal window was opened", not of the two-second
+ * poll, so it is read once and reused. Same key and same lifetime as
+ * `ancestryCache`, because the two are always asked together.
+ */
+const ttyCache = { hostId: null, at: 0, value: null };
+
+async function ttyOf() {
+  const now = Date.now();
+  const machine = host();
+  if (ttyCache.hostId === machine.id && ttyCache.value !== null && now - ttyCache.at < ANCESTRY_TTL_MS) {
+    return ttyCache.value;
+  }
+
+  let value = new Map();
+  try {
+    const { stdout } = await machine.exec(TTY_COMMAND, { timeoutMs: 8000, maxBuffer: 8 * 1024 * 1024 });
+    value = parseTtyTable(stdout.toString("utf8"));
+  } catch {
+    /* No table is a legal answer: no window to name. */
+  }
+  ttyCache.hostId = machine.id;
+  ttyCache.value = value;
+  ttyCache.at = now;
+  return value;
+}
+
+/**
+ * The terminals whose front window can be *chosen*, not merely raised.
+ *
+ * A tty names one tab, but only an application with a scripting dictionary can
+ * be told to select it. These two have one, keyed by bundle id rather than by
+ * name so a rename or a second copy in another folder cannot pick the wrong app.
+ * Everything else — Warp, kitty, Alacritty, WezTerm, Ghostty, the terminal built
+ * into an editor — is only ever activated as an application, and that is what
+ * the jump for it says it does.
+ */
+const SCRIPTED_TERMINALS = new Map([
+  ["com.apple.Terminal", "terminal"],
+  ["com.googlecode.iterm2", "iterm"],
+]);
+
+/** A bundle's `CFBundleIdentifier`, or null when it declares none. */
+const bundleIdCache = new Map();
+
+function bundleIdOf(path) {
+  const key = String(path ?? "");
+  if (key === "") return null;
+  // Read once per bundle: an application's identity does not change while the
+  // process that owns it is alive, and this sits on a path that runs for every
+  // running session on every poll.
+  if (bundleIdCache.has(key)) return bundleIdCache.get(key);
+  let id = null;
+  try {
+    const text = readFileSync(join(key, "Contents", "Info.plist"), "utf8");
+    const match = /<key>CFBundleIdentifier<\/key>\s*<string>([^<]*)<\/string>/.exec(text);
+    id = match === null || match[1].trim() === "" ? null : match[1].trim();
+  } catch {
+    id = null;
+  }
+  bundleIdCache.set(key, id);
+  return id;
+}
+
+/**
  * Where this session's window is, or null.
  *
- * Two answers, in order of precision, and both only ever *name* a place: going
- * there is `focusSession`, because a jump asked for by a click must not be a
- * guess made by a poll.
+ * Three answers, in order of precision, and all three only ever *name* a place:
+ * going there is `focusSession`, because a jump asked for by a click must not be
+ * a guess made by a poll.
  *
  *   cmux. Its own session records carry the workspace it launched an agent in,
  *     which is the exact window. A record is matched by pid as well as by
  *     `<agent>:<sessionId>`, so an agent started by hand in a cmux tab is found
  *     too when the process table was what noticed it.
  *
- *   The application bundle that owns the process. This is the only answer for
- *     an agent running inside some app rather than a terminal — the Codex CLI in
- *     ChatGPT.app, an agent embedded in an IDE — and it is a *local* question by
- *     nature: an application bundle is a window on this machine, while a remote
- *     pid belongs to the other machine's table and must never be matched against
- *     this machine's cmux records.
+ *   The terminal tab the process is attached to. `owningApplication` names the
+ *     application — and on a machine with eleven Terminal tabs that is not yet an
+ *     answer, because all eleven belong to Terminal.app. The controlling tty is
+ *     the tab, and Terminal and iTerm will both select the one that owns it. This
+ *     is the answer for a CLI agent, a TUI, or anything else someone started from
+ *     a shell prompt.
+ *
+ *   The application bundle that owns the process. The only answer for an agent
+ *     running inside some app rather than a terminal — the Codex CLI in
+ *     ChatGPT.app, an agent embedded in an IDE — and the fallback for a terminal
+ *     that cannot be told which tab to show.
+ *
+ * All three are *local* questions by nature: an application bundle is a window on
+ * this machine, and a remote pid belongs to the other machine's table, which must
+ * never be matched against this machine's windows or cmux records.
  *
  * @param {object} card
- * @returns {Promise<{kind: "cmux"|"app", label: string, workspaceId?: string, surfaceId?: string|null, path?: string}|null>}
+ * @returns {Promise<{kind: "cmux"|"terminal"|"app", label: string, workspaceId?: string, surfaceId?: string|null, path?: string, app?: string, tty?: string}|null>}
  */
 async function jumpOf(card) {
   if (card?.running !== true) return null;
@@ -512,7 +590,85 @@ async function jumpOf(card) {
   const pid = card.process?.pid ?? card.live?.pid ?? null;
   if (!Number.isInteger(pid)) return null;
   const owner = owningApplication(await ancestryOf(), pid);
-  return owner === null ? null : { kind: "app", label: owner.name, path: owner.path };
+  if (owner === null) return null;
+
+  const tty = (await ttyOf()).get(pid) ?? null;
+  if (tty !== null && SCRIPTED_TERMINALS.has(bundleIdOf(owner.path))) {
+    return { kind: "terminal", label: owner.name, app: owner.path, tty };
+  }
+  return { kind: "app", label: owner.name, path: owner.path };}
+
+/**
+ * Show one terminal tab, by the device its process holds.
+ *
+ * `osascript` is the only way to select a tab in Terminal or iTerm, and the
+ * script is built from a tty this plugin read off the process table — never from
+ * anything a browser sent — so the only interpolated value is a `/dev/…` path
+ * shaped like one. The answer is read back rather than assumed: a terminal with
+ * no such tab (the tab was closed, or the tty was reused) has to be a failure a
+ * person can see, not a click that did nothing.
+ *
+ * Both scripts are addressed by bundle id, so a second copy of the app or a
+ * renamed bundle cannot make this drive the wrong one. Automation is granted per
+ * application by macOS, so the first jump may be refused; that refusal is
+ * reported as the reason instead of being swallowed.
+ *
+ * @param {"terminal"|"iterm"} which
+ * @param {string} tty
+ * @returns {Promise<{ok: true} | {ok: false, reason: string}>}
+ */
+async function selectTerminalTab(which, tty) {
+  const quoted = JSON.stringify(String(tty));
+  const script =
+    which === "iterm"
+      ? [
+          "tell application id \"com.googlecode.iterm2\"",
+          `set wanted to ${quoted}`,
+          "repeat with w in windows",
+          "repeat with t in tabs of w",
+          "repeat with s in sessions of t",
+          "if tty of s is wanted then",
+          "select w",
+          "select t",
+          "select s",
+          "activate",
+          "return \"selected\"",
+          "end if",
+          "end repeat",
+          "end repeat",
+          "end repeat",
+          "end tell",
+          "return \"not-found\"",
+        ].join("\n")
+      : [
+          "tell application id \"com.apple.Terminal\"",
+          `set wanted to ${quoted}`,
+          "repeat with w in windows",
+          "repeat with t in tabs of w",
+          "if tty of t is wanted then",
+          "set frontmost of w to true",
+          "set selected tab of w to t",
+          "activate",
+          "return \"selected\"",
+          "end if",
+          "end repeat",
+          "end repeat",
+          "end tell",
+          "return \"not-found\"",
+        ].join("\n");
+
+  try {
+    // By name, not by path: `open` is asked for the same way, and a test can put
+    // a stub of either first on `PATH` rather than drive a real terminal.
+    const { stdout } = await execFileAsync("osascript", ["-e", script], {
+      timeout: 8000,
+      maxBuffer: 1024 * 1024,
+    });
+    if (String(stdout).trim() === "selected") return { ok: true };
+    return { ok: false, reason: "那个终端里已经没有这个标签页了" };
+  } catch (error) {
+    return { ok: false, reason: execFailure(error) };
+  }
 }
 
 /**
@@ -1702,6 +1858,88 @@ async function readStore(card) {
   return summariseReading(reading);
 }
 
+/**
+ * One row per running session: where it is, what it is costing, and where it
+ * could be opened or jumped to.
+ *
+ * Extracted from the `preview` op because two surfaces need the same rows: the
+ * panel asks for the machine it is pointed at, and the menu bar asks for *every*
+ * machine at once. A second builder would be a second answer to "what is
+ * running", and two surfaces disagreeing about that is the one failure this
+ * plugin exists to avoid — so there is one builder, called twice.
+ *
+ * `limit` bounds the work rather than the truth: `runningCount` is the full
+ * count either way, so a surface that lists twelve rows can still say how many
+ * there are. It is read *after* the live refresh, which is what makes a row's
+ * jump destination a fact rather than a promise.
+ */
+async function previewOf(cards, ctx, { limit = MAX_PREVIEWS } = {}) {
+  const hooks = await readHooks();
+  await refreshLive(ctx, cards);
+
+  const running = cards.filter((card) => card.running === true);
+  // The two machine facts a surface needs to label an open honestly: whether
+  // cmux is here to be the window, and whether the session is on this machine
+  // at all. Both are about the *machine*, not the row, so they are answered
+  // once and go out with the answer.
+  const machine = { cmux: resolveCmuxCli() !== null, remote: activeRemote() !== null };
+
+  const previews = await mapLimit(running.slice(0, limit), 4, async (card) => {
+    const hook = hooks.get(`${card.agent}:${card.sessionId}`);
+    const derived = await derivePreview(card);
+    // Read in parallel: both walk the same store tail but answer different
+    // questions, and the reading is cached on a byte offset between polls.
+    const reading = await readStore(card);
+    return {
+      key: card.key,
+      agent: card.agent,
+      agentLabel: card.agentLabel,
+      title: card.title,
+      project: card.project,
+      cwd: card.cwd,
+      // The live view drags exactly like the list, so it carries the same fields.
+      file: card.file,
+      sessionId: card.sessionId,
+      resumeCommand: card.resumeCommand ?? null,
+      input: typeof hook?.input === "string" ? oneLine(hook.input, PREVIEW_CHARS) : derived.input,
+      output: typeof hook?.output === "string" ? oneLine(hook.output, PREVIEW_CHARS) : derived.output,
+      phase: typeof hook?.phase === "string" ? hook.phase : derived.output === null ? "working" : "output",
+      at: toMs(hook?.at) ?? derived.at,
+      source: hook === undefined ? "store" : "hook",
+      surfaceId: card.live?.surfaceId ?? null,
+      // Live detail: how long it has been up, what it has spent, what it waits on.
+      pid: card.live?.pid ?? null,
+      startedAt: card.process?.startedAt ?? null,
+      elapsedMs: card.process?.startedAt == null ? null : Date.now() - card.process.startedAt,
+      // What the process is costing, read from the same table as its uptime.
+      // Null when there is no separate process to measure — a DSH session runs
+      // inside this one, and a cmux-latched session may have no live row.
+      cpuPercent: card.process?.cpuPercent ?? null,
+      rssKb: card.process?.rssKb ?? null,
+      // Where a jump would go, named here so the surface offering it can say
+      // where it goes: "跳到 ChatGPT" is a promise, "跳转" is a shrug.
+      jump: card.jump ?? null,
+      // Whether a surface with no terminal of its own can open this row.
+      canOpen: canOpenFromMenu(card, machine),
+      // And, when a row has no way left at all, the facts that say why.
+      blocked: card.blocked ?? null,
+      tokens: reading?.tokens ?? null,
+      model: reading?.model ?? null,
+      models: reading?.models ?? null,
+      pending: reading?.pending ?? null,
+    };
+  });
+
+  return {
+    generatedAt: Date.now(),
+    runningCount: running.length,
+    shown: previews.filter(Boolean).length,
+    sessions: previews.filter(Boolean),
+    hookPath: hooksPath(),
+    ...machine,
+  };
+}
+
 async function derivePreview(card) {
   // A source that owns a non-file store answers the preview from its own query,
   // and is invalidated by the session's own updated-at rather than an mtime.
@@ -1859,7 +2097,9 @@ async function withCmux(cli, run) {
  *
  * Not a transport and not a resume: nothing is started here. `jumpOf` said
  * *where*, this says *go*, and the two are separate on purpose — a poll may
- * discover a destination, but only a click acts on one.
+ * discover a destination, but only a click acts on one. Where that destination
+ * is a tab, "go" means selecting it; where it is an application, it means
+ * bringing it forward; where it is a cmux workspace, it means switching to it.
  *
  * A destination that cannot be reached is reported as `focus-unavailable` with
  * the reason, because the alternative — a click that quietly does nothing — is
@@ -1902,6 +2142,36 @@ async function focusSession(card) {
       sessionId: card.sessionId,
       terminal: null,
       reason: "它在 cmux 的一个工作区里，但这台机器上找不到 cmux 命令",
+    };
+  }
+
+  if (jump.kind === "terminal") {
+    // A tab, not an application: the tty names one window of a terminal that may
+    // have eleven of them open. Selecting it is scripting, which needs the app's
+    // cooperation — so a terminal without a scripting dictionary falls back to
+    // being raised, which is what `app` has always done and is still a jump.
+    const which = SCRIPTED_TERMINALS.get(bundleIdOf(jump.app)) ?? null;
+    if (which === null) {
+      try {
+        await execFileAsync("open", ["-a", jump.label], { timeout: 10000, maxBuffer: 1024 * 1024 });
+      } catch (error) {
+        return { kind: "focus-unavailable", sessionId: card.sessionId, terminal: null, reason: execFailure(error) };
+      }
+      return { kind: "focus", sessionId: card.sessionId, terminal: jump.label, via: "app", label: jump.label, app: jump.app };
+    }
+
+    const selected = await selectTerminalTab(which, jump.tty);
+    if (!selected.ok) {
+      return { kind: "focus-unavailable", sessionId: card.sessionId, terminal: null, reason: selected.reason };
+    }
+    return {
+      kind: "focus",
+      sessionId: card.sessionId,
+      terminal: jump.label,
+      via: "tty",
+      label: jump.label,
+      app: jump.app,
+      tty: jump.tty,
     };
   }
 
@@ -2698,6 +2968,190 @@ function environmentCatalogue() {
 }
 
 /**
+ * Everything that decides *which machine* a read is about, gathered to be put
+ * back exactly as it was.
+ *
+ * The panel's environment is module state — one machine at a time, set by the
+ * environment op and by nothing else — while the menu bar's whole point is to
+ * show every machine at once. Rather than teach every adapter to carry a machine
+ * around (the plumbing this file's `store()` comment exists to avoid), the sweep
+ * borrows the bindings and puts them back.
+ *
+ * Borrowing is only safe if the restore is complete, so this is one list of the
+ * fields the sweep can move and no others. The path-keyed caches are absent on
+ * purpose: they are per environment already (`environmentCaches`), so swapping
+ * them is precisely what should happen and nothing is restored there.
+ */
+function machineBindings() {
+  return {
+    host: activeHost,
+    scope: currentEnvironmentScope(),
+    scanStats: new Map(scanStats),
+    processCache: { ...processCache },
+    cmuxCache: { ...cmuxCache },
+    cmuxWorkspaceCache: { ...cmuxWorkspaceCache },
+    ancestryCache: { ...ancestryCache },
+    ttyCache: { ...ttyCache },
+    lastCards,
+  };
+}
+
+/** Put back what `machineBindings` captured, to the value rather than an equal. */
+function restoreBindings(saved) {
+  activeHost = saved.host;
+  adoptEnvironmentCaches(saved.host.id);
+  setEnvironmentScope(saved.scope);
+  scanStats.clear();
+  for (const [key, value] of saved.scanStats) scanStats.set(key, value);
+  Object.assign(processCache, saved.processCache);
+  Object.assign(cmuxCache, saved.cmuxCache);
+  Object.assign(cmuxWorkspaceCache, saved.cmuxWorkspaceCache);
+  Object.assign(ancestryCache, saved.ancestryCache);
+  Object.assign(ttyCache, saved.ttyCache);
+  lastCards = saved.lastCards;
+}
+
+/** One usable host per environment, kept so a sweep reuses its ssh multiplexing. */
+const sweepHosts = new Map();
+
+function hostForEnvironment(environment) {
+  if (environment.kind === "local") return localHost;
+  let held = sweepHosts.get(environment.id);
+  if (held === undefined) {
+    held = createRemoteHost({ id: environment.id, label: environment.label, alias: environment.alias });
+    sweepHosts.set(environment.id, held);
+  }
+  return held;
+}
+
+/**
+ * How long one sweep's answer stands in for a fresh one.
+ *
+ * The cost of a sweep is real and it is paid by the panel: a machine hop
+ * rebinds module state, so a store read that arrives mid-sweep waits for it
+ * rather than answering with the wrong machine's sessions (see `dispatch`). Five
+ * seconds keeps the menu bar's rows current enough to act on while leaving the
+ * panel's three-second poll mostly uncontended; the refresh command bypasses it.
+ */
+const SWEEP_TTL_MS = 5000;
+
+/** Rows per machine in a sweep: the running count travels separately. */
+const SWEEP_ROWS = 30;
+
+let sweepState = { at: 0, value: null, running: null };
+
+/**
+ * Read every machine, so a surface can show them all at once.
+ *
+ * The panel shows the machine it is pointed at; the menu bar's panel shows all
+ * of them, and "all of them" is not something any single environment read can
+ * answer. So this walks the catalogue, and for each machine does exactly what
+ * the panel would do if it were pointed there: probe it, bind to it, take the
+ * inventory, build the same rows through `previewOf`. No second implementation
+ * of "what is running", which is what keeps the two surfaces from disagreeing.
+ *
+ * Three things make walking safe:
+ *
+ *   Serialized. The bindings below are shared, so two sweeps at once — a timer
+ *     and a refresh click — would interleave their swaps and each read the
+ *     other's machine. One runs at a time; a second asks for the first's answer.
+ *
+ *   Restored. Every bind is put back in a `finally`, so the panel never sees the
+ *     machine the sweep is standing on.
+ *
+ *   Cached. The whole result stands for `SWEEP_TTL_MS`, because a full pass costs
+ *     a probe and a process table per machine and a menu bar redraws once a
+ *     second. A machine that cannot be reached is part of the answer — reported
+ *     as a row with the reason — rather than a hole where a machine should be:
+ *     "unreachable" and "not in the list" are different facts.
+ *
+ * @param {object} ctx
+ * @param {{force?: boolean}} [options]
+ * @returns {Promise<object[]>} One entry per machine, in catalogue order.
+ */
+export async function sweepEnvironments(ctx, { force = false } = {}) {
+  if (!force && sweepState.value !== null && Date.now() - sweepState.at < SWEEP_TTL_MS) return sweepState.value;
+  if (sweepState.running !== null) return await sweepState.running;
+
+  const run = (async () => {
+    // The catalogue is filled on the first request rather than at apply time, so
+    // a sweep is also a chance to notice a machine that was just declared.
+    await refreshEnvironmentList(ctx);
+    const saved = machineBindings();
+    const machines = [];
+    try {
+      for (const environment of environmentState.list) {
+        machines.push(await readMachine(environment, ctx, force));
+      }
+    } finally {
+      restoreBindings(saved);
+      sweepState = { at: Date.now(), value: machines, running: null };
+    }
+    return machines;
+  })();
+
+  sweepState = { ...sweepState, running: run };
+  try {
+    return await run;
+  } catch (error) {
+    // A sweep that threw still has to stop blocking the next one.
+    if (sweepState.running === run) sweepState = { at: 0, value: null, running: null };
+    throw error;
+  }
+}
+
+/**
+ * One machine's answer: reachable or not, and its rows if it is.
+ *
+ * An unreachable machine is answered as itself, with the probe's own words, so
+ * the surface can say which machine is down instead of quietly showing one fewer
+ * row. Nothing is read from it in that case: this machine's store answering under
+ * another machine's name is the failure the guard around every store op exists to
+ * prevent, and a sweep must not be the way around it.
+ */
+async function readMachine(environment, ctx, force) {
+  const base = {
+    id: environment.id,
+    kind: environment.kind,
+    label: environment.label,
+    alias: environment.alias ?? null,
+    at: Date.now(),
+  };
+
+  if (environment.kind === "local") {
+    setEnvironmentScope(null);
+    setHost(localHost);
+  } else {
+    const probe = await probeEnvironment(environment, { force });
+    if (probe.reachable !== true) {
+      return { ...base, reachable: false, error: probe.error ?? `cannot reach ${environment.alias}`, sessions: [], runningCount: 0, cmux: false };
+    }
+    const homes = resolveHomes(environment, probe);
+    if (homes === null) {
+      return { ...base, reachable: false, error: `cannot resolve $HOME on ${environment.alias}`, sessions: [], runningCount: 0, cmux: false };
+    }
+    setEnvironmentScope(homes);
+    setHost(hostForEnvironment(environment));
+  }
+
+  try {
+    const { cards } = await inventory(force, ctx);
+    const preview = await previewOf(cards, ctx, { limit: SWEEP_ROWS });
+    return {
+      ...base,
+      reachable: true,
+      error: null,
+      sessions: preview.sessions,
+      runningCount: preview.runningCount,
+      cmux: preview.cmux === true,
+      at: preview.generatedAt,
+    };
+  } catch (error) {
+    return { ...base, reachable: false, error: String(error?.message ?? error), sessions: [], runningCount: 0, cmux: false };
+  }
+}
+
+/**
  * Refuse a store-reading operation while the active environment is unusable.
  *
  * This is what makes the switcher honest. Without it, selecting an unreachable
@@ -2882,6 +3336,14 @@ async function dispatch(payload, ctx) {
   const op = typeof payload?.op === "string" ? payload.op : "list";
 
   await ensureEnvironment(ctx);
+
+  // A sweep moves the machine bindings for its whole length, so a read that
+  // overtook one would answer for whichever machine the sweep happened to be
+  // standing on. Waiting is what makes the borrow invisible: the panel sees its
+  // own machine, later, instead of another machine's sessions at once. Only the
+  // ops that actually read a store wait — switching and the machine list are how
+  // a person gets out of a machine, and must not queue behind a sweep of it.
+  if (STORE_OPS.has(op) && sweepState.running !== null) await sweepState.running.catch(() => {});
 
   const registered = REGISTRY.get(op);
   if (registered !== undefined) {
@@ -3144,71 +3606,7 @@ async function dispatch(payload, ctx) {
    */
   if (op === "preview") {
     if (lastCards.length === 0) await inventory(false, ctx);
-    const hooks = await readHooks();
-    await refreshLive(ctx, lastCards);
-
-    const running = lastCards.filter((card) => card.running === true);
-    // The two machine facts a surface needs to label an open honestly: whether
-    // cmux is here to be the window, and whether the session is on this machine
-    // at all. Both are about the *machine*, not the row, so they are answered
-    // once and go out with the answer.
-    const machine = { cmux: resolveCmuxCli() !== null, remote: activeRemote() !== null };
-
-    const previews = await mapLimit(running.slice(0, MAX_PREVIEWS), 4, async (card) => {
-      const hook = hooks.get(`${card.agent}:${card.sessionId}`);
-      const derived = await derivePreview(card);
-      // Read in parallel: both walk the same store tail but answer different
-      // questions, and the reading is cached on a byte offset between polls.
-      const reading = await readStore(card);
-      return {
-        key: card.key,
-        agent: card.agent,
-        agentLabel: card.agentLabel,
-        title: card.title,
-        project: card.project,
-        cwd: card.cwd,
-        // The live view drags exactly like the list, so it carries the same fields.
-        file: card.file,
-        sessionId: card.sessionId,
-        resumeCommand: card.resumeCommand ?? null,
-        input: typeof hook?.input === "string" ? oneLine(hook.input, PREVIEW_CHARS) : derived.input,
-        output: typeof hook?.output === "string" ? oneLine(hook.output, PREVIEW_CHARS) : derived.output,
-        phase: typeof hook?.phase === "string" ? hook.phase : derived.output === null ? "working" : "output",
-        at: toMs(hook?.at) ?? derived.at,
-        source: hook === undefined ? "store" : "hook",
-        surfaceId: card.live?.surfaceId ?? null,
-        // Live detail: how long it has been up, what it has spent, what it waits on.
-        pid: card.live?.pid ?? null,
-        startedAt: card.process?.startedAt ?? null,
-        elapsedMs: card.process?.startedAt == null ? null : Date.now() - card.process.startedAt,
-        // What the process is costing, read from the same table as its uptime.
-        // Null when there is no separate process to measure — a DSH session runs
-        // inside this one, and a cmux-latched session may have no live row.
-        cpuPercent: card.process?.cpuPercent ?? null,
-        rssKb: card.process?.rssKb ?? null,
-        // Where a jump would go, named here so the surface offering it can say
-        // where it goes: "跳到 ChatGPT" is a promise, "跳转" is a shrug.
-        jump: card.jump ?? null,
-        // Whether a surface with no terminal of its own can open this row.
-        canOpen: canOpenFromMenu(card, machine),
-        // And, when a row has no way left at all, the facts that say why.
-        blocked: card.blocked ?? null,
-        tokens: reading?.tokens ?? null,
-        model: reading?.model ?? null,
-        models: reading?.models ?? null,
-        pending: reading?.pending ?? null,
-      };
-    });
-
-    return {
-      ok: true,
-      generatedAt: Date.now(),
-      runningCount: running.length,
-      shown: previews.filter(Boolean).length,
-      sessions: previews.filter(Boolean),
-      hookPath: hooksPath(),
-      ...machine,
-    };
+    return { ok: true, ...(await previewOf(lastCards, ctx)) };
   }
 
   /**
@@ -3539,6 +3937,11 @@ export function apply(ctx, config) {
           environments: environmentCatalogue(),
           problems: environmentState.problems,
         }),
+        // Every machine at once, for the surface whose whole point is showing
+        // them together. Passed in rather than asked for over the route: a sweep
+        // binds and unbinds this machine's reads, and the menu bar must be able
+        // to wait for its own answer without the panel's ops waiting too.
+        sweep: (options) => sweepEnvironments(ctx, options),
         onProblem: (reason) => console.warn(`session-hub: menu bar unavailable — ${reason}`),
       }),
     "session-hub: macOS menu bar",
