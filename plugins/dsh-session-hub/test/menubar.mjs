@@ -1215,6 +1215,30 @@ if (!isDarwin) {
       soloPanel.includes("NOTE 正在打开… 已 5s"),
       `and a row that is coming up must say how long for:\n${soloPanel}`,
     );
+
+    // "Reachable, and nothing is running there" is not the same fact as "that
+    // machine did not answer", and both are shown in words: an empty section under
+    // a machine's name would otherwise read as a machine that failed to load —
+    // which is the one thing this panel exists to tell apart. So the sentence is
+    // named once and the dump carries it too, rather than the view holding a string
+    // the snapshot has never heard of.
+    await writeState(
+      buildMenubarState({
+        ...swiftArgs,
+        preview: panelPreview,
+        machines: [MACHINES[1], { ...MACHINES[2], reachable: true, error: null, runningCount: 0, sessions: [] }],
+      }),
+    );
+    const idlePanel = await dumpPanel();
+    ok(!/^ERROR /m.test(idlePanel), `a machine that answered must have nothing to report:\n${idlePanel}`);
+    ok(
+      idlePanel.includes("EMPTY pro22 没有在跑的会话"),
+      `and one with nothing running must say so, in words:\n${idlePanel}`,
+    );
+    ok(
+      !/^EMPTY /m.test(panel),
+      `while a machine that failed says what went wrong and nothing else:\n${panel}`,
+    );
     console.log("menubar: the panel lists every machine, names each destination, and buttons only what works");
 
     // The two states a person actually saw go wrong: a slow first start has to

@@ -491,6 +491,15 @@ func panelHeader(_ state: HubState?, now: Date) -> (title: String, subtitle: Str
 /// different machine.
 let panelFootNote = "定位和打开只对当前机器有效——别的机器上的窗口，要在那台机器上按"
 
+/// What a machine with nothing running says.
+///
+/// Named rather than written twice, because it is written twice: the panel draws
+/// it under the machine's header and `--dump-panel` describes it. "Reachable, and
+/// nothing is running there" is a fact worth a sentence — an empty section under
+/// a machine's name is otherwise indistinguishable from a machine that failed to
+/// load, which is the one thing this panel exists to tell apart.
+let panelEmptyNote = "没有在跑的会话"
+
 /// One machine's section, in reading order.
 func panelSection(_ machine: MachineRow, state: HubState?, now: Date) -> PanelSection {
     let id = machine.id ?? ""
@@ -1590,7 +1599,7 @@ final class SessionPanel: NSObject, NSPopoverDelegate {
             stack.addArrangedSubview(line)
             line.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         } else if section.rows.isEmpty {
-            let line = wrapping("没有在跑的会话", size: 11, color: NSColor.tertiaryLabelColor)
+            let line = wrapping(panelEmptyNote, size: 11, color: NSColor.tertiaryLabelColor)
             stack.addArrangedSubview(line)
             line.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
@@ -1725,7 +1734,11 @@ final class SessionPanel: NSObject, NSPopoverDelegate {
             if let badge = section.badge { line += " \(badge)" }
             if !section.detail.isEmpty { line += " \(section.detail)" }
             out.append(line)
-            if let error = section.error, !error.isEmpty { out.append("ERROR \(section.title) \(error)") }
+            if let error = section.error, !error.isEmpty {
+                out.append("ERROR \(section.title) \(error)")
+            } else if section.rows.isEmpty {
+                out.append("EMPTY \(section.title) \(panelEmptyNote)")
+            }
             for row in section.rows {
                 out.append("ROW \(row.key) \(row.title)")
                 if !row.meta.isEmpty { out.append("META \(row.meta)") }
