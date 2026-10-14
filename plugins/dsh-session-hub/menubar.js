@@ -399,7 +399,7 @@ export function startMenubar(ctx, config, deps = {}) {
   if (!settings.enabled) return () => {};
   if (process.platform !== "darwin") return () => {};
 
-  const { dispatch, environmentInfo, onProblem } = deps;
+  const { dispatch, environmentInfo, onProblem, sweep } = deps;
   const build = deps.ensureHelper ?? ensureMenubarHelper;
   const launch = deps.spawnHelper ?? spawnMenubarHelper;
 
@@ -413,6 +413,18 @@ export function startMenubar(ctx, config, deps = {}) {
   let publishing = false;
   let switching = false;
   let lastSeq = 0;
+  /**
+   * A publish that arrived while one was already running.
+   *
+   * Skipping a publish that overlaps another is right — the snapshot is built
+   * from scratch either way, so a second one in flight buys nothing. Skipping the
+   * *reason* for it is not: "立即刷新" that lands during a publish used to be
+   * dropped outright, which is a menu item that does nothing, and so did the
+   * publish that announces an open settling, which is what the popup is waiting
+   * for. So the request is kept, with the strongest urgency it was asked for, and
+   * run the moment the current one finishes.
+   */
+  let queued = null;
   /**
    * A session being opened right now.
    *
@@ -459,7 +471,12 @@ export function startMenubar(ctx, config, deps = {}) {
   };
 
   const publish = async (options = {}) => {
-    if (stopped || publishing) return;
+    if (stopped) return;
+    if (publishing) {
+      // Do not drop the request — see `queued`.
+      queued = { force: options.force === true || queued?.force === true };
+      return;
+    }
     publishing = true;
     try {
       const environments = typeof environmentInfo === "function" ? environmentInfo() : null;
@@ -496,6 +513,10 @@ export function startMenubar(ctx, config, deps = {}) {
       }
     } finally {
       publishing = false;
+      const next = queued;
+      queued = null;
+      // After a publish, never inside it: publishing is what this re-enters.
+      if (next !== null && !stopped) void publish(next);
     }
   };
 
