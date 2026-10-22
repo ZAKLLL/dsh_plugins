@@ -788,7 +788,7 @@ Host 插件 (menubar.js)                         原生助手 (Swift)
 四个刻意决定：
 
 - **数据只有一个来源**。菜单栏调用的就是面板每 2 秒调的那个 `preview` op，所以两边不可能对「谁在跑」给出不同答案，也不会出现第二套扫描逻辑慢慢和第一套漂移。
-- **两个动作走的就是面板那两个 op**（下一节展开）：`session-open`（在 cmux 中打开 / 在终端里继续）和 `session-focus`（跳到 `<label>`），和面板里点的是同一批调用、同一条阶梯。命令通道**只认这四个**：`refresh` / `environment` / `session-focus` / `session-open`——任何 `chat-*` 都会被当成未知命令拒掉。
+- **两个动作走的就是面板那两个 op**（下一节展开）：`session-open`（在 cmux 中打开 / 在终端里继续）和 `session-focus`（跳到 `<label>`），和面板里点的是同一批调用、同一条阶梯。命令通道**只认这五个**：`refresh` / `environment` / `session-focus` / `session-open` / `menubar-off`——任何 `chat-*` 都会被当成未知命令拒掉。`menubar-off` 也不走 op：它就是「把状态栏关掉」这件事本身，由 Host 记住并停掉助手。
 - **切环境走的是 `environment` op**。和面板里点一下完全同一条路径：会被持久化、会走同一个探针、连不上会照样报错。菜单栏不是一个旁路。
 - **原生那半不认识 agent**。它只会画一份 JSON、写一行 JSON；所有知识留在 Node 里，所以能靠断言验证，而不是靠肉眼看菜单。
 
@@ -796,25 +796,32 @@ Host 插件 (menubar.js)                         原生助手 (Swift)
 
 ### 打开它
 
-插件里默认**关**。一个装上去就往每个人菜单栏塞图标的插件，属于那种「不看也不生效」的惊喜；而且它真的会起一个进程。在 profile 的 `cordis.patch.yml` 里打开：
+插件里默认**关**。一个装上去就往每个人菜单栏塞图标的插件，属于那种「不看也不生效」的惊喜；而且它真的会起一个进程。所以**唯一的开关在 Agents 会话管理面板的底栏**：打开面板，勾上「状态栏」。打开之后助手才编译、才启动；再取消勾选，它会立刻退出。
+
+这次选择记在 `~/.dsh/session-hub/menubar/preference.json`，和菜单栏助手放在一起：关掉是这个文件里的 `"enabled": false`，不是「没有文件」与「有文件」的巧合。所以：
+
+- 新装的机器、没点过这个开关的机器，菜单栏里什么都没有；
+- 点过一次「打开」之后，DSH 重启它还在（这是人自己要求的，不该忘）；
+- 在菜单栏自己的菜单里点「退出菜单栏」，助手会把这条当成一次命令发回来，Host 记住「关」并停掉它——不会下次启动又从地里冒出来。
+
+第一次打开会用系统的 `swiftc` 把 `menubar/SessionHubMenuBar.swift` 编译到 `~/.dsh/session-hub/menubar/SessionHubMenuBar`（约 2–3 秒），之后只在源文件比二进制新时重编译。没装 Xcode 命令行工具的机器会在面板里说清原因，开关退回「关」，面板其余部分照常工作——缺少工具链不是错误，只是没有菜单栏。
+
+刷新频率仍可在 profile 的 `cordis.patch.yml` 里调（它们不是开关，改了要重启 DSH）：
 
 ```yaml
 - id: session-hub
   name: dsh-session-hub
   config:
     menubar:
-      enabled: true
       # stateIntervalMs: 2000    # 快照频率，下限 500ms、上限 60s
       # commandIntervalMs: 500   # 读命令文件的频率，下限 100ms、上限 10s
 ```
-
-改完**重启 DSH**（这是 Host 半边）。第一次启动会用系统的 `swiftc` 把 `menubar/SessionHubMenuBar.swift` 编译到 `~/.dsh/session-hub/menubar/SessionHubMenuBar`，之后只在源文件比二进制新时重编译。没装 Xcode 命令行工具的机器会**跳过菜单栏并说明原因**，面板照常工作——缺少工具链不是错误，只是没有菜单栏。
 
 助手读取的目录可以用 `DSH_SESSION_HUB_MENUBAR_DIR` 覆盖（测试就是这么隔离的）。
 
 ### 生命周期：跟着 DSH，不落地
 
-助手是 **Host 进程的子进程**，启动参数里带着宿主 pid；它每秒检查一次那个 pid，宿主没了就自己退出。插件被 dispose（热重载、退出）时会 `kill` 它。所以既**不会出现两个菜单栏图标**，也**不会在 DSH 退出后留下孤儿**。没有 LaunchAgent、没有登录项、没有装进 `/Applications` 的任何东西；不想要了，删掉那段 config 即可，系统里没有残留。
+助手是 **Host 进程的子进程**，启动参数里带着宿主 pid；它每秒检查一次那个 pid，宿主没了就自己退出。插件被 dispose（热重载、退出）时会 `kill` 它。所以既**不会出现两个菜单栏图标**，也**不会在 DSH 退出后留下孤儿**。没有 LaunchAgent、没有登录项、没有装进 `/Applications` 的任何东西；不想要了，取消面板里那个勾即可，系统里没有残留。
 
 ### 菜单里有什么
 
@@ -1207,7 +1214,7 @@ dsh-session-hub/
 ├── ssh.js              # ssh 调用怎么拼：shq() 引号、Buffer 不解码、bracketed() 探针哨兵
 ├── ways.js             # 一条会话能怎么打开（focus / app / terminal）：从 adapter 的 openPlan 推导，宿主与客户端共用一套说法
 ├── environments.js     # 有哪些环境、读 ~/.ssh/config、探活、记住选了哪个和用户加的机器（描述性，不自己装配）
-├── menubar.js          # macOS 菜单栏的 Host 半边：写 state.json、读 command.json、找 swiftc 编译并 spawn 助手（见上）
+├── menubar.js          # macOS 菜单栏的 Host 半边：开关与偏好文件、写 state.json、读 command.json、找 swiftc 编译并 spawn 助手（见上）
 ├── menubar/
 │   └── SessionHubMenuBar.swift  # 原生助手：只会画 JSON 和写一行 JSON，随 DSH 生随 DSH 死
 ├── client.js           # 客户端半边：侧栏入口 / 全屏面板 / 右侧栏 tab（会话·实时）/ 输入框桥 / 删除弹窗 / 环境切换条 / 配置编辑器
@@ -1322,7 +1329,7 @@ node test/focus.mjs    # `跳到它的窗口`：cmux 记录 / 家族树 / app bu
 node test/preview.mjs  # 实时预览的推导、hook 覆盖、sink 的输入校验、「终端里直接起的 agent」能否被进程表发现（含它那一行的 CPU/内存），以及引用与 handoff 载荷（DSH 目录 / pi 文件）
 node test/imports.mjs  # 静态导入检查：用了没导入 / 导入了没用（宿主半边全部模块）
 node test/environments.mjs  # 环境目录、ssh 配置解析、机器管理（加/测/隐藏/忘记）、配置围栏与备份、以及「连不上」绝不冒充「没有会话」
-node test/menubar.mjs  # 菜单栏：配置开关、快照形状、命令协议与去重、session-open / session-focus 两个命令、dispose 杀助手；并真的 swiftc 编译一次、用 --dump / --dump-window / --render 断言菜单与会话详情弹窗
+node test/menubar.mjs  # 菜单栏：默认关闭与面板开关（控制器）、偏好文件、快照形状、命令协议与去重、session-open / session-focus / menubar-off、dispose 杀助手；并真的 swiftc 编译一次、用 --dump / --dump-window / --render 断言菜单与会话详情弹窗
 node test/remote.mjs   # 假 ssh 把另一台机器搬到本机：远端存储的每个操作、远端进程表与 cwd、探针哨兵、真·远端清单、一键打开的引号、以及「在跑就不许删」
 ```
 

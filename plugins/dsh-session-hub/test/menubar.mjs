@@ -27,6 +27,7 @@ process.env.DSH_SESSION_HUB_HOME = await mkdtemp(join(tmpdir(), "dsh-session-hub
 
 const {
   buildMenubarState,
+  createMenubarController,
   ensureMenubarHelper,
   helperNeedsBuild,
   menubarPaths,
@@ -34,34 +35,160 @@ const {
   normalizeMenubarConfig,
   payloadFor,
   readMenubarCommand,
+  readMenubarPreference,
   startMenubar,
   swiftcCandidates,
   validMenubarCommand,
+  writeMenubarPreference,
 } = await import("../menubar.js");
 
 const equal = (actual, expected, message) => assert.equal(actual, expected, message);
 const ok = (value, message) => assert.ok(value, message);
 
 /* ------------------------------------------------------------------ *
- * 1. The config turns it on, and only then
+ * 1. Off by default, and only the panel's switch changes that
  * ------------------------------------------------------------------ */
 
-equal(normalizeMenubarConfig(undefined).enabled, false, "the menu bar is off unless it is asked for");
-equal(normalizeMenubarConfig({}).enabled, false, "and an unrelated config does not switch it on");
-equal(normalizeMenubarConfig({ menubar: true }).enabled, true, "`menubar: true` is the short form");
-equal(normalizeMenubarConfig({ menubar: { enabled: true } }).enabled, true);
+equal(normalizeMenubarConfig(undefined).stateIntervalMs, 2000, "the snapshot cadence has a default");
+equal(normalizeMenubarConfig({}).commandIntervalMs, 500, "and so does the command poll");
 equal(
-  normalizeMenubarConfig({ menubar: { enabled: true, stateIntervalMs: 1 } }).stateIntervalMs,
+  normalizeMenubarConfig({ menubar: { stateIntervalMs: 1 } }).stateIntervalMs,
   500,
   "an interval below the floor is clamped, so a typo cannot hammer the stores",
 );
 equal(
-  normalizeMenubarConfig({ menubar: { enabled: true, stateIntervalMs: 10 ** 9 } }).stateIntervalMs,
+  normalizeMenubarConfig({ menubar: { stateIntervalMs: 10 ** 9 } }).stateIntervalMs,
   60000,
   "and one above the ceiling is clamped too",
 );
-equal(normalizeMenubarConfig({ menubar: "yes" }).enabled, false, "a non-object config is not a yes");
-console.log("menubar: config normalization");
+equal(
+  normalizeMenubarConfig({ menubar: "yes" }).stateIntervalMs,
+  2000,
+  "a non-object config is ignored rather than guessed at",
+);
+equal(
+  "enabled" in normalizeMenubarConfig({ menubar: { enabled: true } }),
+  false,
+  "the profile cannot switch it on: the panel is the only switch, so there is one answer",
+);
+
+const preferencePaths = menubarPaths(join(process.env.DSH_SESSION_HUB_HOME, "menubar"));
+equal(await readMenubarPreference(preferencePaths), false, "no remembered choice means off");
+await writeMenubarPreference(preferencePaths, true);
+equal(await readMenubarPreference(preferencePaths), true, "a remembered yes is read back");
+await writeMenubarPreference(preferencePaths, false);
+equal(await readMenubarPreference(preferencePaths), false, "and so is a no");
+
+/* ---- the controller is the only thing that may start it ---- */
+const controllerSpawns = [];
+const controllerKills = [];
+const controllerProblems = [];
+const makeController = (deps = {}) =>
+  createMenubarController({
+    config: { menubar: { stateIntervalMs: 20, commandIntervalMs: 10 } },
+    deps: {
+      platform: "darwin",
+      dispatch: async (payload) => (payload.op === "preview" ? { ok: true, runningCount: 0, sessions: [] } : { ok: true }),
+      environmentInfo: () => ({ active: null, environments: [], problems: [] }),
+      sweep: async () => [],
+      ensureHelper: async () => ({ ok: true }),
+      spawnHelper: (binary) => {
+        controllerSpawns.push(binary);
+        return { kill: () => controllerKills.push(binary) };
+      },
+      onProblem: (reason) => controllerProblems.push(reason),
+      ...deps,
+    },
+  });
+const waitForStatus = async (controller, predicate, message) => {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (predicate(controller.status())) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`timed out waiting for: ${message}`);
+};
+const waitForPreference = async (value) => {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if ((await readMenubarPreference(preferencePaths)) === value) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`the remembered choice never became ${value}`);
+};
+
+const off = makeController();
+equal(off.status().enabled, false, "creating the controller puts nothing on the menu bar");
+equal(off.status().running, false, "and starts no helper");
+equal(controllerSpawns.length, 0, "which is the default this whole surface has to keep");
+await off.restore();
+equal(off.status().enabled, false, "restoring with no remembered yes leaves it off");
+
+await off.setEnabled(true);
+await waitForStatus(off, (s) => s.running === true, "the helper to start");
+equal(off.status().enabled, true, "asking for it starts it");
+equal(await readMenubarPreference(preferencePaths), true, "the yes is remembered, so a restart keeps the surface");
+await off.setEnabled(false);
+await waitForStatus(off, (s) => s.running === false, "the helper to stop");
+equal(controllerKills.length, 1, "turning it off kills the helper");
+await waitForPreference(false);
+off.dispose();
+
+const failing = makeController({ ensureHelper: async () => ({ ok: false, reason: "no swiftc found" }) });
+await failing.setEnabled(true);
+await waitForStatus(failing, (s) => s.starting === false, "the failed start to settle");
+equal(failing.status().enabled, false, "a helper that cannot be built turns the switch back off");
+equal(failing.status().problem, "no swiftc found", "and says why, in the bridge's own words");
+await waitForPreference(false);
+failing.dispose();
+
+// A helper that dies on its own must not wedge the switch. The regression this
+// guards: the controller kept the dead bridge's dispose, so the next "on" found
+// a stale handle and spawned nothing while claiming to be on.
+const children = [];
+const crashy = createMenubarController({
+  config: { menubar: { stateIntervalMs: 20, commandIntervalMs: 10 } },
+  deps: {
+    platform: "darwin",
+    dispatch: async (payload) => (payload.op === "preview" ? { ok: true, runningCount: 0, sessions: [] } : { ok: true }),
+    environmentInfo: () => ({ active: null, environments: [], problems: [] }),
+    sweep: async () => [],
+    ensureHelper: async () => ({ ok: true }),
+    spawnHelper: (binary) => {
+      const child = {
+        binary,
+        killed: false,
+        exit: null,
+        once(event, callback) {
+          if (event === "exit") this.exit = callback;
+        },
+        kill() {
+          this.killed = true;
+        },
+      };
+      children.push(child);
+      return child;
+    },
+  },
+});
+await crashy.setEnabled(true);
+await waitForStatus(crashy, (s) => s.running === true, "the first helper");
+children[0].exit();
+await waitForStatus(crashy, (s) => s.enabled === false, "the crash to turn the switch off");
+equal(crashy.status().problem, "the menu bar helper exited", "and to say the helper went away");
+await waitForPreference(false);
+await crashy.setEnabled(true);
+await waitForStatus(crashy, (s) => s.running === true, "a fresh helper after the crash");
+equal(children.length, 2, "turning it back on must spawn a new helper, not reuse the dead one");
+await crashy.setEnabled(false);
+crashy.dispose();
+
+// macOS only: elsewhere the op refuses instead of pretending.
+const notMac = createMenubarController({ deps: { platform: "linux" } });
+equal(notMac.status().supported, false, "a non-macOS Host has no status bar to offer");
+const refused = await notMac.setEnabled(true);
+equal(refused.ok, false, "so the switch refuses rather than silently doing nothing");
+notMac.dispose();
+
+console.log("menubar: off by default, and only the panel's switch starts it");
 
 /* ------------------------------------------------------------------ *
  * 2. The snapshot the helper reads
@@ -340,6 +467,14 @@ console.log("menubar: a jump is a command like any other, and carries no transpo
 
 equal(payloadFor({ action: "environment", id: "e" }).op, "environment");
 equal(payloadFor({ action: "refresh" }), null, "a refresh needs no op — publishing is the refresh");
+// The menu's quit is a command, not a stray exit: the Host has to hear it so the
+// remembered answer becomes off and the switch agrees with what is on screen.
+equal(
+  validMenubarCommand({ action: "menubar-off", seq: 19 })?.action,
+  "menubar-off",
+  "the menu can ask for the status bar to be turned off",
+);
+equal(payloadFor({ action: "menubar-off" }), null, "and that needs no op: it is the bridge's own lifecycle");
 console.log("menubar: command to op mapping");
 
 const dir = join(process.env.DSH_SESSION_HUB_HOME, "menubar");
@@ -468,6 +603,8 @@ if (!isDarwin) {
   const spawned = [];
   const killed = [];
   const problems = [];
+  /** When the helper's own "quit" reached the bridge. */
+  const menuBarOff = [];
   /**
    * Every sweep this bridge asked the Host for.
    *
@@ -518,7 +655,7 @@ if (!isDarwin) {
 
   const dispose = startMenubar(
     {},
-    { menubar: { enabled: true, stateIntervalMs: 20, commandIntervalMs: 10 } },
+    { menubar: { stateIntervalMs: 20, commandIntervalMs: 10 } },
     {
       dispatch: async (payload) => {
         seen.push(payload);
@@ -548,6 +685,11 @@ if (!isDarwin) {
         return { kill: () => killed.push(binary) };
       },
       onProblem: (reason) => problems.push(reason),
+      // The menu's own quit arrives as a command; the bridge hands it to its
+      // owner instead of inventing a second "off".
+      onDisable: async () => {
+        menuBarOff.push(Date.now());
+      },
     },
   );
 
@@ -779,6 +921,17 @@ if (!isDarwin) {
   );
   console.log("menubar: publish, switch, refresh, and stale-command handling");
 
+  // The helper's own "quit" is a command like any other. It has to reach the
+  // owner — which remembers the off and stops the bridge — rather than only
+  // ending a process and leaving a checked switch behind.
+  await writeFile(paths.command, JSON.stringify({ action: "menubar-off", seq: 601 }), "utf8");
+  ok(
+    await waitFor(() => menuBarOff.length === 1, "the menu's quit to reach the bridge"),
+    "the menu's quit must be handed to the owner",
+  );
+  ok(await waitFor(() => missing(paths.command), "the quit to be consumed"), "and consumed like every other command");
+  console.log("menubar: the menu's quit travels back as a command");
+
   dispose();
   equal(killed.length, 1, "disposing the plugin must kill the helper");
   const afterDispose = seen.length;
@@ -794,7 +947,7 @@ if (!isDarwin) {
     const failingBridge = (reason, spawns, reported) =>
       startMenubar(
         {},
-        { menubar: { enabled: true, stateIntervalMs: 20, commandIntervalMs: 10 } },
+        { menubar: { stateIntervalMs: 20, commandIntervalMs: 10 } },
         {
           dispatch: async (payload) => (payload.op === "preview" ? PREVIEW : { ok: true }),
           environmentInfo: () => ENVIRONMENTS,

@@ -2016,6 +2016,25 @@ envActive = null;
 answerAsRemote = false;
 console.log("environment: dialling is not failure, failure is not dialling, and a read that raced the switch waits");
 
+// The status bar switch: in the panel footer, in the panel's words, off unless
+// somebody turned it on. Its state comes over the route, so this renders until
+// the answer has landed — render-only passes, so nothing else is asked.
+if (process.platform === "darwin") {
+  let footerTree = null;
+  let toggles = [];
+  for (let attempt = 0; attempt < 40 && toggles.length === 0; attempt += 1) {
+    footerTree = render(SidebarTab, { sessionId: "selftest", inputActions: null }).tree;
+    toggles = hostElements(footerTree, "sh-toggle");
+    if (toggles.length === 0) await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal(toggles.length, 1, "the panel footer must offer the status bar switch");
+  assert.equal(textOf(toggles[0]), "menubar", "labelled in the panel's own words");
+  assert.equal(toggles[0].props.title, "menubarHint", "with the default-off explanation on hover");
+  const checkbox = toggles[0].props.children?.[0];
+  assert.equal(checkbox?.props?.checked, false, "and it starts off — the status bar is not something to turn off");
+  console.log("status bar: a switch in the panel, off until asked for");
+}
+
 for (const cleanup of cleanups) cleanup();
 globalThis.fetch = realFetch;
 console.log("\nrender test: all assertions passed");

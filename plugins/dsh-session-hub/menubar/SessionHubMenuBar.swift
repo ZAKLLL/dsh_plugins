@@ -901,8 +901,17 @@ final class MenubarApp: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Quit is a *choice*: tell the Host, so the remembered answer becomes off.
+    ///
+    /// The helper still goes away on its own — a person who clicks quit must not
+    /// be left with a status item because the Host was busy — but the command
+    /// gets a moment to be read first, or the next DSH start would put back the
+    /// surface that was just dismissed.
     @objc private func quit() {
-        NSApp.terminate(nil)
+        writeCommand(action: "menubar-off", fields: [:])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            NSApp.terminate(nil)
+        }
     }
 
     /// Append a command for the plugin to pick up.

@@ -64,6 +64,12 @@ window.__ModuleLoader__.load({
       manual: "Run this in a terminal",
       running: "running",
       onlyRunning: "Running only",
+      menubar: "Status bar",
+      menubarHint:
+        "Show the running sessions in the macOS menu bar. Off by default — turning it on starts a small helper process, and the choice is remembered.",
+      menubarStarting: "Starting…",
+      menubarFailed: "The status bar could not start: {message}",
+      menubarNotice: "Running the previous helper build: {message}",
       noComposer: "Open a conversation first — the draft lives in the composer.",
       dragHint: "Drag a card into the composer to hand its history to the agent.",
       inserted: "Session reference added to the draft — press Enter to send.",
@@ -269,6 +275,11 @@ window.__ModuleLoader__.load({
       manual: "请在终端执行",
       running: "运行中",
       onlyRunning: "只看运行中",
+      menubar: "状态栏",
+      menubarHint: "在 macOS 菜单栏显示正在运行的会话。默认关闭；打开后会起一个小的助手进程，并且会记住这次选择。",
+      menubarStarting: "启动中…",
+      menubarFailed: "状态栏没能启动：{message}",
+      menubarNotice: "正在运行上一版助手：{message}",
       noComposer: "请先打开一个对话——草稿住在输入框里。",
       dragHint: "把卡片拖进输入框，即可把会话原始文件引用交给当前 agent。",
       inserted: "会话引用已放进输入框，回车即可发送。",
@@ -541,6 +552,11 @@ window.__ModuleLoader__.load({
 .sh-spacer{flex:auto}
 .sh-empty{color:var(--dsw-alias-label-secondary);text-align:center;padding:44px 12px;font-size:12px;line-height:1.7}
 .sh-foot{color:var(--dsw-alias-label-secondary);border-top:1px solid var(--dsw-alias-border-l2);flex:none;align-items:center;gap:10px;margin-top:10px;padding-top:9px;font-size:11px;display:flex}
+.sh-toggle{cursor:pointer;user-select:none;color:var(--dsw-alias-label-tertiary);flex:none;align-items:center;gap:5px;display:inline-flex;white-space:nowrap}
+.sh-toggle:hover{color:var(--dsw-alias-label-primary)}
+.sh-toggle input{accent-color:var(--dsw-alias-button-primary-fill);cursor:pointer;margin:0;width:12px;height:12px}
+.sh-toggle input:disabled{cursor:default}
+.sh-toggle-on,.sh-toggle-on:hover{color:var(--dsw-alias-label-primary)}
 .sh-toast{background:var(--dsw-alias-bg-layer-3,var(--dsw-alias-bg-layer-2));border:1px solid var(--dsw-alias-border-l2);box-shadow:var(--dsw-shadow-lv3,0 8px 24px #0004);color:var(--dsw-alias-label-primary);border-radius:999px;flex:none;padding:4px 12px;font-size:11px}
 .sh-toast-error{color:var(--dsw-alias-state-error-primary,inherit)}
 .sh-tab-title{align-items:center;gap:6px;min-width:0;display:flex}
@@ -2855,6 +2871,99 @@ window.__ModuleLoader__.load({
         );
       }
 
+      /**
+       * The macOS status bar switch.
+       *
+       * Default is off, and the only place to change it is here — the panel is
+       * where somebody is already looking at every session, so it is where
+       * "show this outside the window" belongs. The Host owns the answer (the
+       * helper is its child process and outlives the page), so this component
+       * only renders what the host reports and asks it to change.
+       *
+       * A switch can take a moment: the first enable compiles the Swift helper.
+       * Rather than block the request, the Host answers `starting` and this
+       * polls until it settles — and if it fails, says why and turns itself off
+       * instead of leaving a checked box that shows nothing.
+       */
+      function MenubarToggle({ t, say }) {
+        const [state, setState] = React.useState(null);
+        const [busy, setBusy] = React.useState(false);
+        const pollTimer = React.useRef(null);
+        const reported = React.useRef(null);
+
+        const load = React.useCallback(async () => {
+          try {
+            setState(await request("menubar", { action: "status" }));
+          } catch {
+            // A stale Host that does not know this op: there is no switch to
+            // offer, and a dead control is worse than none.
+            setState({ supported: false });
+          }
+        }, []);
+
+        React.useEffect(() => {
+          load();
+        }, [load]);
+
+        // Poll only while something is actually happening.
+        React.useEffect(() => {
+          if (state?.starting !== true) return undefined;
+          pollTimer.current = setTimeout(async () => {
+            try {
+              const next = await request("menubar", { action: "status" });
+              setState(next);
+              if (next.starting !== true && next.enabled !== true && next.problem && reported.current !== next.problem) {
+                reported.current = next.problem;
+                say(t("menubarFailed", { message: next.problem }), true);
+              }
+            } catch {
+              /* Transient; the next tick asks again. */
+            }
+          }, 1000);
+          return () => clearTimeout(pollTimer.current);
+        }, [state, t, say]);
+
+        if (state === null || state.supported !== true) return null;
+
+        const on = state.enabled === true;
+        const toggle = async () => {
+          setBusy(true);
+          try {
+            const next = await request("menubar", { action: on ? "disable" : "enable" });
+            setState(next);
+            if (next.problem && next.enabled !== true) {
+              reported.current = next.problem;
+              say(t("menubarFailed", { message: next.problem }), true);
+            }
+          } catch (error) {
+            say(t("failed", { message: String(error?.message ?? error) }), true);
+          } finally {
+            setBusy(false);
+          }
+        };
+
+        const label =
+          state.starting === true ? `${t("menubar")} · ${t("menubarStarting")}` : t("menubar");
+        const title = state.problem
+          ? t("menubarFailed", { message: state.problem })
+          : state.notice
+            ? t("menubarNotice", { message: state.notice })
+            : t("menubarHint");
+
+        return h(
+          "label",
+          { className: `sh-toggle${on ? " sh-toggle-on" : ""}`, title },
+          h("input", {
+            type: "checkbox",
+            checked: on,
+            disabled: busy,
+            "aria-label": t("menubar"),
+            onChange: toggle,
+          }),
+          h("span", null, label),
+        );
+      }
+
       function HubBody({ variant, composerFace, setDragging, close }) {
         const panelState = React.useSyncExternalStore(panel.subscribe, panel.get, panel.get);
         const [sessions, setSessions] = React.useState([]);
@@ -3430,6 +3539,7 @@ window.__ModuleLoader__.load({
             h(
               "div",
               { className: "sh-foot" },
+              h(MenubarToggle, { t, say }),
               h("span", { className: "sh-spacer" }),
               panelState.toast !== null &&
                 h(

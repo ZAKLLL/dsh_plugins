@@ -37,9 +37,13 @@ export const MENUBAR_SOURCE = join(HERE, "menubar", "SessionHubMenuBar.swift");
 /**
  * Defaults, and why each is what it is.
  *
- * `enabled` is false: a plugin that put an item in every user's menu bar the
- * moment it was installed would be a surprise, and it is the one behaviour that
- * cannot be undone by not looking at it. The panel's config turns it on.
+ * There is no `enabled` here on purpose. A plugin that put an item in every
+ * user's menu bar the moment it was installed would be a surprise, and it is the
+ * one behaviour that cannot be undone by not looking at it — so the surface is
+ * **off** until somebody asks for it, and the only place to ask is the panel
+ * (`createMenubarController` below owns that answer). The session-hub config is
+ * timing, not a second switch: two switches would disagree the first time
+ * someone edits the one they are not looking at.
  *
  * `stateIntervalMs` matches the live view's own 2-second poll, so the menu and
  * the panel age together. `commandIntervalMs` is faster because it is the delay
@@ -47,7 +51,6 @@ export const MENUBAR_SOURCE = join(HERE, "menubar", "SessionHubMenuBar.swift");
  *
  */
 export const MENUBAR_DEFAULTS = {
-  enabled: false,
   stateIntervalMs: 2000,
   commandIntervalMs: 500,
 };
@@ -65,6 +68,7 @@ const COMMAND_DEADLINE_MS = 30000;
 
 const STATE_FILE = "state.json";
 const COMMAND_FILE = "command.json";
+const PREFERENCE_FILE = "preference.json";
 
 function boundedInt(value, fallback, min, max) {
   const number = Number(value);
@@ -72,13 +76,17 @@ function boundedInt(value, fallback, min, max) {
   return Math.min(max, Math.max(min, Math.round(number)));
 }
 
-/** Read `config.menubar` into the shape the bridge uses. Never throws. */
+/**
+ * Read `config.menubar` into the shape the bridge uses. Never throws.
+ *
+ * Only the intervals are read. Whether the menu bar exists at all is a person's
+ * choice, made in the panel and remembered next to the helper — not a profile
+ * setting that would need a restart to change.
+ */
 export function normalizeMenubarConfig(config) {
   const raw = config?.menubar;
-  if (raw === true) return { ...MENUBAR_DEFAULTS, enabled: true };
   if (raw === null || raw === undefined || typeof raw !== "object") return { ...MENUBAR_DEFAULTS };
   return {
-    enabled: raw.enabled === true,
     stateIntervalMs: boundedInt(raw.stateIntervalMs, MENUBAR_DEFAULTS.stateIntervalMs, 500, 60000),
     commandIntervalMs: boundedInt(raw.commandIntervalMs, MENUBAR_DEFAULTS.commandIntervalMs, 100, 10000),
   };
@@ -90,11 +98,36 @@ export function menubarPaths(dir) {
     dir,
     state: join(dir, STATE_FILE),
     command: join(dir, COMMAND_FILE),
+    preference: join(dir, PREFERENCE_FILE),
     binary: join(dir, "SessionHubMenuBar"),
     helperLog: join(dir, "helper.log"),
     buildLog: join(dir, "build.log"),
     source: MENUBAR_SOURCE,
   };
+}
+
+/**
+ * Whether the person asked for the menu bar.
+ *
+ * Off unless a stored `yes` says otherwise: a missing, unreadable or malformed
+ * file is "no", because the safe answer for a surface that starts a process is
+ * the one that starts nothing.
+ */
+export async function readMenubarPreference(paths) {
+  try {
+    const raw = JSON.parse(await readFile(paths.preference, "utf8"));
+    return raw?.enabled === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Remember the choice. Atomic, so a crash cannot leave a half-written answer. */
+export async function writeMenubarPreference(paths, enabled) {
+  await mkdir(dirname(paths.preference), { recursive: true });
+  const temporary = `${paths.preference}.${process.pid}.tmp`;
+  await writeFile(temporary, JSON.stringify({ version: 1, enabled: enabled === true }, null, 2), "utf8");
+  await rename(temporary, paths.preference);
 }
 
 /**
@@ -214,6 +247,10 @@ export function buildMenubarState({ environments, preview, machines, opening, fa
 /** What a parsed command must carry, and which actions exist at all. */
 const COMMAND_FIELDS = {
   refresh: [],
+  // The menu's own "quit" is a *choice*, not a crash: it has to travel back to
+  // the Host so the remembered answer becomes "off" too. A helper that simply
+  // exited would be put back on the next DSH start, having been asked to leave.
+  "menubar-off": [],
   environment: ["id"],
   "session-focus": ["key"],
   "session-open": ["key"],
@@ -470,6 +507,11 @@ export function payloadFor(command) {
 /**
  * Publish, consume, repeat — until the returned dispose is called.
  *
+ * Ownership is the caller's: this function starts the surface when it is called
+ * and stops it when the dispose is called. Whether it *should* be running is the
+ * controller's question (`createMenubarController`), which is the one answer the
+ * panel and the remembered preference share.
+ *
  * `deps` exists so a test can drive the whole loop with a fake dispatcher and a
  * fake spawner: the file protocol is the part worth asserting, and it is the part
  * that cannot be checked by reading the Swift.
@@ -478,10 +520,9 @@ export function payloadFor(command) {
  */
 export function startMenubar(ctx, config, deps = {}) {
   const settings = normalizeMenubarConfig(config);
-  if (!settings.enabled) return () => {};
   if (process.platform !== "darwin") return () => {};
 
-  const { dispatch, environmentInfo, onProblem, sweep } = deps;
+  const { dispatch, environmentInfo, onProblem, onReady, onExit, onDisable, sweep } = deps;
   const build = deps.ensureHelper ?? ensureMenubarHelper;
   const launch = deps.spawnHelper ?? spawnMenubarHelper;
 
@@ -531,6 +572,22 @@ export function startMenubar(ctx, config, deps = {}) {
 
   const report = (reason) => {
     if (typeof onProblem === "function") onProblem(reason);
+  };
+
+  /**
+   * Answer the owner exactly once: did the surface come up, and if not why not.
+   *
+   * `report` is the log line (a stale helper still draws, a command failed); this
+   * is the verdict the panel's switch is allowed to show. Two different promises
+   * on purpose: a build that failed but left an older binary running is a
+   * *working* status item with a caveat, and turning the switch off for it would
+   * take away the surface that does work.
+   */
+  let settled = false;
+  const tellReady = (result) => {
+    if (settled) return;
+    settled = true;
+    if (typeof onReady === "function") onReady(result);
   };
 
   /**
@@ -710,6 +767,14 @@ export function startMenubar(ctx, config, deps = {}) {
     if (command.seq <= lastSeq) return;
     lastSeq = command.seq;
 
+    // The one command that ends this surface. It is answered by the owner, so
+    // the choice is remembered and the helper is stopped by the same path the
+    // panel's switch uses — no second "off" implementation.
+    if (command.action === "menubar-off") {
+      if (typeof onDisable === "function") await onDisable();
+      return;
+    }
+
     // Opening a window is the slow command, and it is fire-and-forget: see
     // `startOpening`.
     if (command.action === "session-open") {
@@ -753,18 +818,35 @@ export function startMenubar(ctx, config, deps = {}) {
         // behind is a worse surface, not a missing one.
         if ((await statOrNull(paths.binary)) === null) {
           report(helper.reason);
+          tellReady({ ok: false, reason: helper.reason });
           return;
         }
         report(`${helper.reason} — the menu bar is running the helper that was already built`);
       }
       if (stopped) return;
       child = launch(paths.binary, dir, process.pid, paths);
+      // A helper that goes away on its own — a crash, or the macOS "quit" — must
+      // not leave the bridge polling a surface nobody can see. The owner decides
+      // what that means for the remembered choice.
+      if (child !== null && typeof child?.once === "function") {
+        child.once("exit", () => {
+          child = null;
+          if (typeof onExit === "function") onExit();
+        });
+      }
+      tellReady({
+        ok: true,
+        degraded: helper.ok !== true,
+        reason: helper.ok === true ? null : helper.reason,
+      });
       void publish().then(scheduleState, scheduleState);
       commandTimer = setInterval(() => {
         void pollCommand();
       }, settings.commandIntervalMs);
     } catch (error) {
-      report(`menu bar bridge failed to start: ${String(error?.message ?? error)}`);
+      const reason = `menu bar bridge failed to start: ${String(error?.message ?? error)}`;
+      report(reason);
+      tellReady({ ok: false, reason });
     }
   };
 
@@ -782,4 +864,183 @@ export function startMenubar(ctx, config, deps = {}) {
       }
     }
   };
+}
+
+/**
+ * The one owner of "is the menu bar on?".
+ *
+ * The panel draws a switch, the native menu draws a "quit", and a restart has to
+ * remember the answer — three places that would otherwise each decide for
+ * themselves whether the bridge is running. This turns all three into calls on
+ * one piece of state:
+ *
+ *   - nothing is started until `setEnabled(true)` (or a remembered `yes` on
+ *     start), because the default has to be *off*: this plugin must not put a
+ *     status item on a menu bar its owner did not ask about;
+ *   - the choice is written to `preference.json` before the helper is started,
+ *     so a crash or a restart cannot silently change it;
+ *   - a helper that cannot come up turns the switch back off and says why, rather
+ *     than leaving a checked box promising a surface that is not there.
+ *
+ * `deps` carries the same Host facts `startMenubar` needs, plus `onProblem` for
+ * the log line. `platform` is overridable for the tests, which otherwise could
+ * not check the macOS-only refusal.
+ */
+export function createMenubarController({ ctx, config, deps = {} } = {}) {
+  const settings = normalizeMenubarConfig(config);
+  const paths = menubarPaths(join(sessionHubHome(), "menubar"));
+  const supported = (deps.platform ?? process.platform) === "darwin";
+
+  let enabled = false;
+  let starting = false;
+  let running = false;
+  /** Why the surface could not be started, in the bridge's own words. */
+  let problem = null;
+  /** A caveat that did not stop the surface (a stale helper still drawing). */
+  let notice = null;
+  let stop = null;
+  let disposed = false;
+  /**
+   * Which start the pending callbacks belong to.
+   *
+   * A disable that lands while a helper is still being built would otherwise be
+   * followed by that build's "ready" and a status item nobody asked for any more.
+   */
+  let generation = 0;
+  /** Serialised, so a double-click on the switch cannot start and stop at once. */
+  let chain = Promise.resolve();
+
+  const report = (reason) => {
+    if (typeof deps.onProblem === "function") deps.onProblem(reason);
+  };
+
+  const status = () => ({
+    supported,
+    enabled,
+    starting,
+    running,
+    problem,
+    notice,
+  });
+
+  const remember = async (value) => {
+    try {
+      await writeMenubarPreference(paths, value);
+    } catch (error) {
+      // The surface can still run this session; only the memory failed, and a
+      // switch that silently forgets is worth exactly this line in the log.
+      report(`could not remember the status bar choice: ${String(error?.message ?? error)}`);
+    }
+  };
+
+  /** Stop the bridge, if any, and invalidate its pending callbacks. */
+  const halt = () => {
+    generation += 1;
+    starting = false;
+    running = false;
+    if (stop === null) return;
+    const dispose = stop;
+    stop = null;
+    try {
+      dispose();
+    } catch {
+      /* Already gone. */
+    }
+  };
+
+  const startBridge = () => {
+    if (disposed || !supported || stop !== null || starting) return;
+    const mine = (generation += 1);
+    starting = true;
+    running = false;
+    problem = null;
+    notice = null;
+    stop = startMenubar(ctx, { menubar: settings }, {
+      ...deps,
+      onProblem: report,
+      onReady: (result) => {
+        if (mine !== generation || disposed) return;
+        starting = false;
+        if (result?.ok === true) {
+          running = true;
+          notice = typeof result.reason === "string" && result.reason !== "" ? result.reason : null;
+          return;
+        }
+        const reason =
+          typeof result?.reason === "string" && result.reason !== "" ? result.reason : "the menu bar helper did not start";
+        problem = reason;
+        running = false;
+        halt();
+        enabled = false;
+        void remember(false);
+      },
+      onExit: () => {
+        if (mine !== generation || disposed) return;
+        // The process is already gone, but the timers that fed it are not:
+        // clearing them here is what lets the switch start a fresh bridge
+        // instead of finding a stale dispose and silently doing nothing.
+        halt();
+        // A quit that came from the panel or the remembered preference was
+        // already accounted for by `halt`; only an exit nobody asked for lands
+        // here, and it must not come back on the next start.
+        if (!enabled) return;
+        enabled = false;
+        problem = "the menu bar helper exited";
+        void remember(false);
+      },
+      onDisable: () => {
+        void setEnabled(false).catch(() => {});
+      },
+    });
+    if (typeof stop !== "function") stop = null;
+  };
+
+  const apply = async (next) => {
+    if (disposed) return { ok: false, error: "session-hub is not active", ...status() };
+    if (next && !supported) {
+      return { ok: false, error: "the status bar is only available on macOS", ...status() };
+    }
+    if (next) {
+      enabled = true;
+      problem = null;
+      await remember(true);
+      if (!starting && !running) startBridge();
+      return { ok: true, ...status() };
+    }
+    enabled = false;
+    problem = null;
+    notice = null;
+    await remember(false);
+    halt();
+    return { ok: true, ...status() };
+  };
+
+  const setEnabled = (next) => {
+    const run = () => apply(next === true);
+    const queued = chain.then(run, run);
+    // A refusal is an answer, not a broken chain: the next click must still run.
+    chain = queued.catch(() => {});
+    return queued;
+  };
+
+  /**
+   * Start what was on last time, and nothing else.
+   *
+   * Called once per Host generation. A remembered "off" — or no file at all —
+   * must not touch the menu bar, which is the whole default this exists to keep.
+   */
+  const restore = async () => {
+    if (disposed || !supported) return status();
+    if (!(await readMenubarPreference(paths))) return status();
+    if (disposed) return status();
+    return setEnabled(true);
+  };
+
+  const dispose = () => {
+    disposed = true;
+    enabled = false;
+    halt();
+  };
+
+  return { status, setEnabled, restore, dispose, paths };
 }

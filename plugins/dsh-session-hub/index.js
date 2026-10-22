@@ -61,7 +61,8 @@ import {
   parseTtyTable,
 } from "./host.js";
 import { shq } from "./ssh.js";
-import { startMenubar } from "./menubar.js";
+import { createMenubarController } from "./menubar.js";
+import { menubarOps } from "./ops/menubar.js";
 import { localStore } from "./store.js";
 
 import {
@@ -3291,7 +3292,7 @@ function hubState() {
  * and each handler is checked against the same contract the adapters use. The
  * rest of the chain below is what has not moved yet.
  */
-const REGISTRY = opRegistry([...environmentOps]);
+const REGISTRY = opRegistry([...environmentOps, ...menubarOps]);
 
 /**
  * What an op module is allowed to reach for.
@@ -3304,10 +3305,23 @@ const REGISTRY = opRegistry([...environmentOps]);
 /** The card for a key from the last scan, or null. */
 const findCardByKey = (key) => lastCards.find((card) => card.key === key) ?? null;
 
+/**
+ * The live menu-bar controller, for the generation `apply` most recently ran.
+ *
+ * A module-scope slot, not a service lookup: the controller owns a child process
+ * and its own timers, so it must be exactly the object this Host's effect
+ * created. `HOST_SERVICES.menubar` reads it at request time, which is also what
+ * lets a reload replace it without rebuilding the service table.
+ */
+let menubarControl = null;
+
 const HOST_SERVICES = {
   LOCAL_ENVIRONMENT,
   adapterOf,
   findCard: findCardByKey,
+  // A function, not the controller itself: `HOST_SERVICES` is built once, while
+  // a reload replaces the controller, and the op must read the live one.
+  menubar: () => menubarControl,
   home,
   MAX_CONFIG_BYTES,
   SOURCES,
@@ -3928,9 +3942,15 @@ export function apply(ctx, config) {
   // The menu bar reads the same `preview` op the browser does, so the two can
   // never disagree about what is running, and a machine chosen from it goes
   // through the same `environment` op — persisted and probed identically.
-  ctx.effect(
-    () =>
-      startMenubar(ctx, config, {
+  //
+  // Nothing starts here. The controller recreates the remembered answer and is
+  // otherwise a pair of calls from the panel (`menubar` op): the default is off,
+  // and there is exactly one owner of that state per Host generation.
+  ctx.effect(() => {
+    const control = createMenubarController({
+      ctx,
+      config,
+      deps: {
         dispatch,
         environmentInfo: () => ({
           active: describeEnvironment(),
@@ -3943,9 +3963,21 @@ export function apply(ctx, config) {
         // to wait for its own answer without the panel's ops waiting too.
         sweep: (options) => sweepEnvironments(ctx, options),
         onProblem: (reason) => console.warn(`session-hub: menu bar unavailable — ${reason}`),
-      }),
-    "session-hub: macOS menu bar",
-  );
+      },
+    });
+    menubarControl = control;
+    // Read the remembered choice, then start only if it says yes. Deliberately
+    // not awaited: applying is synchronous, and a preference file must not delay
+    // the panel's route. A failure here is reported by the controller; it must
+    // not become an unhandled rejection in the Host.
+    void control.restore().catch((error) => {
+      console.warn(`session-hub: could not restore the menu bar choice — ${String(error?.message ?? error)}`);
+    });
+    return () => {
+      if (menubarControl === control) menubarControl = null;
+      control.dispose();
+    };
+  }, "session-hub: macOS menu bar");
 }
 
 /**
