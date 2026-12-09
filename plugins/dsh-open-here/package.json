@@ -1,0 +1,28 @@
+{
+  "name": "dsh-open-here",
+  "version": "0.1.0",
+  "private": true,
+  "description": "从终端一条命令把当前目录打开成 DSH 工作区——`code .` 的 DSH 版。",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}

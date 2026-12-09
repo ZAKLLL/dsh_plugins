@@ -1,0 +1,10 @@
+# Bundle patch layer for dsh-open-here.
+#
+# One row. The Host half (`index.js`) serves `/api/open-here`, which harvests
+# the request files a shell command drops under `~/.dsh/open-here/requests`.
+# The `dsh.client` declaration in package.json makes the web app load
+# `client.js` as the Browser half, which is the only side able to register a
+# Workspace and switch the window to it.
+- insert:
+    - id: open-here
+      name: dsh-open-here
